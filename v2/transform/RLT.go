@@ -26,6 +26,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 	"strings"
 
 	internal "github.com/flanglet/kanzi-go/v2/internal"
@@ -36,9 +37,8 @@ const (
 	_RLT_RUN_LEN_ENCODE2  = (255 - _RLT_RUN_LEN_ENCODE1) << 8 // used to encode run length
 	_RLT_RUN_THRESHOLD    = 3
 	_RLT_MAX_RUN          = 0xFFFF + _RLT_RUN_LEN_ENCODE2 + _RLT_RUN_THRESHOLD - 1
-	_RLT_MAX_RUN4         = _RLT_MAX_RUN - 4
+	_RLT_MAX_RUN8         = _RLT_MAX_RUN - 8
 	_RLT_MIN_BLOCK_LENGTH = 16
-	_RLT_DEFAULT_ESCAPE   = 0xFB
 )
 
 // RLT a Run Length Transform with escape symbol
@@ -81,7 +81,7 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 	}
 
 	dt := internal.DT_UNDEFINED
-	findBestEscape := true
+	minRun := _RLT_RUN_THRESHOLD + 2 // 5 by default; 4 for TPAQ/TPAQX
 
 	if this.ctx != nil {
 		if val, containsKey := (*this.ctx)["dataType"]; containsKey {
@@ -96,233 +96,304 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 				return 0, 0, fmt.Errorf("RLT forward transform skip")
 			}
 		}
-
 		if val, containsKey := (*this.ctx)["entropy"]; containsKey {
 			entropyName, ok := val.(string)
-
-			if ok == false {
+			if !ok {
 				return 0, 0, errors.New("RLT forward transform failed: invalid entropy type")
 			}
-
 			entropyType := strings.ToUpper(entropyName)
-
-			// Fast track if fast entropy coder is used
-			if entropyType == "NONE" || entropyType == "ANS0" ||
-				entropyType == "HUFFMAN" || entropyType == "RANGE" {
-				findBestEscape = false
+			if entropyType == "TPAQ" || entropyType == "TPAQX" {
+				minRun = _RLT_RUN_THRESHOLD + 1
 			}
 		}
 	}
 
-	escape := byte(_RLT_DEFAULT_ESCAPE)
+	freqs := [256]int{}
+	internal.ComputeHistogram(src, freqs[:], true, false)
 
-	if findBestEscape == true {
-		freqs := [256]int{}
-		internal.ComputeHistogram(src, freqs[:], true, false)
+	if dt == internal.DT_UNDEFINED {
+		dt = internal.DetectSimpleType(len(src), freqs[:])
 
-		if dt == internal.DT_UNDEFINED {
-			dt = internal.DetectSimpleType(len(src), freqs[:])
-
-			if this.ctx != nil && dt != internal.DT_UNDEFINED {
-				(*this.ctx)["dataType"] = dt
-			}
-
-			if dt == internal.DT_DNA || dt == internal.DT_BASE64 || dt == internal.DT_UTF8 {
-				return 0, 0, fmt.Errorf("RLT forward transform skip")
-			}
+		if this.ctx != nil && dt != internal.DT_UNDEFINED {
+			(*this.ctx)["dataType"] = dt
 		}
 
-		minIdx := 0
+		if dt == internal.DT_DNA || dt == internal.DT_BASE64 || dt == internal.DT_UTF8 {
+			return 0, 0, fmt.Errorf("RLT forward transform skip")
+		}
+	}
 
-		// Select escape symbol
-		if freqs[minIdx] > 0 {
-			for i, f := range &freqs {
-				if f < freqs[minIdx] {
-					minIdx = i
+	minIdx := 0
 
-					if f == 0 {
-						break
-					}
+	// Select escape symbol
+	if freqs[minIdx] > 0 {
+		for i, f := range &freqs {
+			if f < freqs[minIdx] {
+				minIdx = i
+
+				if f == 0 {
+					break
 				}
 			}
 		}
-
-		escape = byte(minIdx)
 	}
-
-	srcIdx := 0
-	dstIdx := 0
-	srcEnd := len(src)
-	srcEnd4 := srcEnd - 4
-	dstEnd := len(dst)
-	run := 0
-	var err error
-	prev := src[srcIdx]
-	srcIdx++
+	escape := byte(minIdx)
+	hasEscape := freqs[minIdx] > 0
+	srcIdx, dstIdx := 0, 0
+	srcEnd, dstEnd := len(src), len(dst)
+	srcEnd8 := srcEnd - 8
+	res := true
 	dst[dstIdx] = escape
 	dstIdx++
-	dst[dstIdx] = prev
-	dstIdx++
-
-	if prev == escape {
-		dst[dstIdx] = 0
-		dstIdx++
+	const MASK_01_6 uint64 = (0x00000101 << 32) | 0x01010101
+	const MASK_80_6 uint64 = (0x00008080 << 32) | 0x80808080
+	const MASK_01_8 uint64 = (0x01010101 << 32) | 0x01010101
+	escMask := MASK_01_6 * uint64(escape)
+	runMask := uint64(0x00FFFFFF)
+	if minRun == 5 {
+		runMask = 0xFFFFFFFF
 	}
 
-	// Main loop
-	for {
-		if prev == src[srcIdx] {
-			v := uint32(0x01010101) * uint32(prev)
+	// Main loop: load 8 bytes at a time and test whether the leading minRun bytes
+	// are identical ((d1 & runMask) == 0). If not, copy 6 literal bytes at once
+	// whenever the 6 leading positions contain no 3-byte repeat and no escape byte.
+	if hasEscape == false {
+		for srcIdx < srcEnd8 {
+			x := binary.LittleEndian.Uint64(src[srcIdx:])
+			d1 := x ^ (x >> 8)
 
-			if v == binary.LittleEndian.Uint32(src[srcIdx:]) {
-				srcIdx += 4
-				run += 4
+			if (d1 & runMask) != 0 {
+				d2 := d1 | (d1 >> 8)
+				z := ((d2 - MASK_01_6) & ^d2) & MASK_80_6
 
-				if run < _RLT_MAX_RUN4 && srcIdx < srcEnd4 {
+				if (z == 0) && (dstIdx+8 <= dstEnd) {
+					binary.LittleEndian.PutUint64(dst[dstIdx:], x)
+					srcIdx += 6
+					dstIdx += 6
 					continue
 				}
-			} else {
-				srcIdx++
-				run++
 
-				if prev == src[srcIdx] {
-					srcIdx++
-					run++
-
-					if prev == src[srcIdx] {
-						srcIdx++
-						run++
-
-						if run < _RLT_MAX_RUN4 && srcIdx < srcEnd4 {
-							continue
-						}
-					}
-				}
-			}
-		}
-
-		if run > _RLT_RUN_THRESHOLD {
-			if dstIdx+6 >= dstEnd {
-				err = errors.New("RLT forward transform skip: output buffer is too small")
-				break
-			}
-
-			dst[dstIdx] = prev
-			dstIdx++
-
-			if prev == escape {
-				dst[dstIdx] = 0
-				dstIdx++
-			}
-
-			dst[dstIdx] = escape
-			dstIdx++
-
-			dstIdx += emitRunLength(dst[dstIdx:dstEnd], run)
-		} else if prev != escape {
-			if dstIdx+run >= dstEnd {
-				err = errors.New("RLT forward transform skip: output buffer is too small")
-				break
-			}
-
-			for run > 0 {
-				dst[dstIdx] = prev
-				dstIdx++
-				run--
-			}
-		} else { // escape literal
-			if dstIdx+2*run >= dstEnd {
-				err = errors.New("RLT forward transform skip: output buffer is too small")
-				break
-			}
-
-			for run > 0 {
-				dst[dstIdx] = escape
-				dst[dstIdx+1] = 0
-				dstIdx += 2
-				run--
-			}
-		}
-
-		prev = src[srcIdx]
-		srcIdx++
-		run = 1
-
-		if srcIdx >= srcEnd4 {
-			break
-		}
-	}
-
-	if err == nil {
-		// run == 1
-		if prev != escape {
-			if dstIdx+run < dstEnd {
-				for run > 0 {
-					dst[dstIdx] = prev
-					dstIdx++
-					run--
-				}
-			}
-		} else { // escape literal
-			if dstIdx+2*run < dstEnd {
-				for run > 0 {
-					dst[dstIdx] = escape
-					dst[dstIdx+1] = 0
-					dstIdx += 2
-					run--
-				}
-			}
-		}
-
-		// Emit the last few bytes
-		for srcIdx < srcEnd && dstIdx < dstEnd {
-			if src[srcIdx] == escape {
-				if dstIdx+2 >= dstEnd {
+				if dstIdx >= dstEnd {
+					res = false
 					break
 				}
 
-				dst[dstIdx] = escape
-				dst[dstIdx+1] = 0
-				dstIdx += 2
+				dst[dstIdx] = byte(x)
+				dstIdx++
 				srcIdx++
 				continue
 			}
 
-			dst[dstIdx] = src[srcIdx]
-			srcIdx++
-			dstIdx++
-		}
+			cur := byte(x)
+			v64 := MASK_01_8 * uint64(cur)
+			diff0 := x ^ v64
+			var run int
 
-		if srcIdx != srcEnd {
-			err = errors.New("RLT forward transform skip: output buffer is too small")
-		} else if dstIdx >= srcIdx {
-			err = errors.New("RLT forward transform skip: no compression")
+			if diff0 != 0 {
+				run = bits.TrailingZeros64(diff0) >> 3
+				srcIdx += run
+			} else {
+				run = 8
+				srcIdx += 8
+
+				for (run < _RLT_MAX_RUN8) && (srcIdx <= srcEnd8) {
+					diff := binary.LittleEndian.Uint64(src[srcIdx:]) ^ v64
+
+					if diff == 0 {
+						srcIdx += 8
+						run += 8
+					} else {
+						n := bits.TrailingZeros64(diff) >> 3
+						srcIdx += n
+						run += n
+						break
+					}
+				}
+
+				for (run < _RLT_MAX_RUN) && (srcIdx < srcEnd) && (src[srcIdx] == cur) {
+					srcIdx++
+					run++
+				}
+			}
+
+			if dstIdx+6 >= dstEnd {
+				res = false
+				break
+			}
+
+			dstIdx += emitRunLength(dst[dstIdx:], run, escape, cur)
+		}
+	} else {
+		for srcIdx < srcEnd8 {
+			x := binary.LittleEndian.Uint64(src[srcIdx:])
+			d1 := x ^ (x >> 8)
+
+			if (d1 & runMask) != 0 {
+				d2 := d1 | (d1 >> 8)
+				e := x ^ escMask
+				z := (((d2 - MASK_01_6) & ^d2) | ((e - MASK_01_6) & ^e)) & MASK_80_6
+
+				if (z == 0) && (dstIdx+8 <= dstEnd) {
+					binary.LittleEndian.PutUint64(dst[dstIdx:], x)
+					srcIdx += 6
+					dstIdx += 6
+					continue
+				}
+
+				cur := byte(x)
+
+				if cur != escape {
+					if dstIdx >= dstEnd {
+						res = false
+						break
+					}
+
+					dst[dstIdx] = cur
+					dstIdx++
+					srcIdx++
+				} else {
+					if dstIdx+2 >= dstEnd {
+						res = false
+						break
+					}
+
+					dst[dstIdx] = escape
+					dstIdx++
+					dst[dstIdx] = 0
+					dstIdx++
+					srcIdx++
+				}
+
+				continue
+			}
+
+			cur := byte(x)
+			v64 := MASK_01_8 * uint64(cur)
+			diff0 := x ^ v64
+			var run int
+
+			if diff0 != 0 {
+				run = bits.TrailingZeros64(diff0) >> 3
+				srcIdx += run
+			} else {
+				run = 8
+				srcIdx += 8
+
+				for (run < _RLT_MAX_RUN8) && (srcIdx <= srcEnd8) {
+					diff := binary.LittleEndian.Uint64(src[srcIdx:]) ^ v64
+
+					if diff == 0 {
+						srcIdx += 8
+						run += 8
+					} else {
+						n := bits.TrailingZeros64(diff) >> 3
+						srcIdx += n
+						run += n
+						break
+					}
+				}
+
+				for (run < _RLT_MAX_RUN) && (srcIdx < srcEnd) && (src[srcIdx] == cur) {
+					srcIdx++
+					run++
+				}
+			}
+
+			if dstIdx+6 >= dstEnd {
+				res = false
+				break
+			}
+
+			dstIdx += emitRunLength(dst[dstIdx:], run, escape, cur)
 		}
 	}
 
+	if res == true {
+		// Emit the last few bytes
+		for srcIdx < srcEnd {
+			cur := src[srcIdx]
+			srcIdx++
+			run := 1
+
+			for (srcIdx < srcEnd) && (src[srcIdx] == cur) {
+				srcIdx++
+				run++
+			}
+
+			if run >= minRun {
+				if dstIdx+6 >= dstEnd {
+					res = false
+					break
+				}
+
+				dstIdx += emitRunLength(dst[dstIdx:], run, escape, cur)
+			} else if cur != escape {
+				if dstIdx+run >= dstEnd {
+					res = false
+					break
+				}
+
+				for ; run > 0; run-- {
+					dst[dstIdx] = cur
+					dstIdx++
+				}
+			} else {
+				if dstIdx+(2*run) >= dstEnd {
+					res = false
+					break
+				}
+
+				for ; run > 0; run-- {
+					dst[dstIdx] = escape
+					dstIdx++
+					dst[dstIdx] = 0
+					dstIdx++
+				}
+			}
+		}
+
+		res = res && srcIdx == srcEnd
+	}
+
+	var err error
+	maxDst := srcIdx
+	if srcIdx >= 1024 {
+		maxDst -= srcIdx >> 10
+	}
+	if !res {
+		err = errors.New("RLT forward transform skip: output buffer is too small")
+	} else if dstIdx >= maxDst {
+		err = errors.New("RLT forward transform skip: no compression")
+	}
 	return uint(srcIdx), uint(dstIdx), err
 }
 
-func emitRunLength(dst []byte, run int) int {
+func emitRunLength(dst []byte, run int, escape, val byte) int {
+	dst[0] = val
+	dst[1] = 0
+	dstIdx := 1
+	if val == escape {
+		dstIdx = 2
+	}
+	dst[dstIdx] = escape
+	dstIdx++
 	run -= _RLT_RUN_THRESHOLD
 
 	// Encode run length
 	if run < _RLT_RUN_LEN_ENCODE1 {
-		dst[0] = byte(run)
-		return 1
+		dst[dstIdx] = byte(run)
+		return dstIdx + 1
 	}
-
-	var dstIdx int
 
 	if run < _RLT_RUN_LEN_ENCODE2 {
 		run -= _RLT_RUN_LEN_ENCODE1
-		dst[0] = byte(_RLT_RUN_LEN_ENCODE1 + (run >> 8))
-		dstIdx = 1
+		dst[dstIdx] = byte(_RLT_RUN_LEN_ENCODE1 + (run >> 8))
+		dstIdx++
 	} else {
 		run -= _RLT_RUN_LEN_ENCODE2
-		dst[0] = byte(0xFF)
-		dst[1] = byte(run >> 8)
-		dstIdx = 2
+		dst[dstIdx] = byte(0xFF)
+		dst[dstIdx+1] = byte(run >> 8)
+		dstIdx += 2
 	}
 
 	dst[dstIdx] = byte(run)
