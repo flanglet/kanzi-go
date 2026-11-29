@@ -16,6 +16,7 @@ limitations under the License.
 package benchmark
 
 import (
+	"bytes"
 	"fmt"
 	"math/rand"
 	"testing"
@@ -37,6 +38,30 @@ func BenchmarkHuffman(b *testing.B) {
 		b.Error(err)
 	}
 }
+
+func BenchmarkHuffman1(b *testing.B) {
+	if err := testEntropySpeed(b, "HUFFMAN1"); err != nil {
+		b.Fatal(err)
+	}
+}
+func BenchmarkRange(b *testing.B) {
+	if err := testEntropySpeed(b, "RANGE"); err != nil {
+		b.Fatal(err)
+	}
+}
+func BenchmarkTPAQX(b *testing.B) {
+	if err := testEntropySpeed(b, "TPAQX"); err != nil {
+		b.Fatal(err)
+	}
+}
+func BenchmarkNoneEntropy(b *testing.B) {
+	if err := testEntropySpeed(b, "NONE"); err != nil {
+		b.Fatal(err)
+	}
+}
+
+const entropyBenchmarkSize = 50000
+const entropyBenchmarkRounds = 3
 
 func BenchmarkANS0(b *testing.B) {
 	if err := testEntropySpeed(b, "ANS0"); err != nil {
@@ -81,7 +106,9 @@ func getEncoder(name string, obs kanzi.OutputBitStream) kanzi.EntropyEncoder {
 
 	ctx := make(map[string]any)
 	ctx["entropy"] = name
-	ctx["bsVersion"] = uint(6)
+	ctx["bsVersion"] = uint(8)
+	ctx["blockSize"] = uint(entropyBenchmarkSize)
+	ctx["size"] = uint(entropyBenchmarkSize)
 	eType, _ := entropy.GetType(name)
 
 	res, err := entropy.NewEntropyEncoder(obs, ctx, eType)
@@ -106,7 +133,9 @@ func getDecoder(name string, ibs kanzi.InputBitStream) kanzi.EntropyDecoder {
 
 	ctx := make(map[string]any)
 	ctx["entropy"] = name
-	ctx["bsVersion"] = uint(6)
+	ctx["bsVersion"] = uint(8)
+	ctx["blockSize"] = uint(entropyBenchmarkSize)
+	ctx["size"] = uint(entropyBenchmarkSize)
 	eType, _ := entropy.GetType(name)
 
 	res, err := entropy.NewEntropyDecoder(ibs, ctx, eType)
@@ -119,13 +148,16 @@ func getDecoder(name string, ibs kanzi.InputBitStream) kanzi.EntropyDecoder {
 }
 
 func testEntropySpeed(b *testing.B, name string) error {
+	b.ReportAllocs()
+	// Each benchmark operation performs three complete encode/decode round trips.
+	b.SetBytes(entropyBenchmarkRounds * entropyBenchmarkSize)
 	// Initialize with a fixed seed to get consistent results
 	r := rand.New(rand.NewSource(1234567))
 	repeats := []int{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}
 
-	for jj := 0; jj < 3; jj++ {
+	for jj := 0; jj < entropyBenchmarkRounds; jj++ {
 		iter := b.N
-		size := 50000
+		size := entropyBenchmarkSize
 		values1 := make([]byte, size)
 		values2 := make([]byte, size)
 		bs := internal.NewBufferStream(make([]byte, 0, size))
@@ -154,8 +186,8 @@ func testEntropySpeed(b *testing.B, name string) error {
 			ec := getEncoder(name, obs)
 
 			// Encode
-			if _, err := ec.Write(values1); err != nil {
-				msg := fmt.Sprintf("An error occurred during encoding: %v\n", err)
+			if n, err := ec.Write(values1); err != nil || n != len(values1) {
+				msg := fmt.Sprintf("Encoding returned (%d, %v), want (%d, nil)", n, err, len(values1))
 				b.Fatal(msg)
 			}
 
@@ -170,9 +202,13 @@ func testEntropySpeed(b *testing.B, name string) error {
 			ed := getDecoder(name, ibs)
 
 			// Decode
-			if _, err := ed.Read(values2); err != nil {
-				msg := fmt.Sprintf("An error occurred during decoding: %v\n", err)
+			if n, err := ed.Read(values2); err != nil || n != len(values2) {
+				msg := fmt.Sprintf("Decoding returned (%d, %v), want (%d, nil)", n, err, len(values2))
 				b.Fatal(msg)
+			}
+
+			if !bytes.Equal(values1, values2) {
+				b.Fatal("entropy round-trip mismatch")
 			}
 
 			ed.Dispose()
