@@ -27,7 +27,7 @@ import (
 
 // Keep this aligned with the active stream format. Pending v8 codecs and their
 // tests must advance together; v8-only assertions do not apply to v7 releases.
-const transformTestBitstreamVersion = uint(8)
+const transformTestBitstreamVersion = uint(7)
 
 // transformTestCase holds data for a single test case for testTransformCorrectness.
 type transformTestCase struct {
