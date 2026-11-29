@@ -12,5 +12,10 @@ Regenerate using the recorded C++ revision:
 python3 generate_rlt_reference.py --cpp-root /path/to/kanzi-cpp
 ```
 
+Use `--output other-reference.json` to select a different filename in this
+`testdata` directory. Directory components and symlink outputs are rejected.
+Writes replace the destination atomically, leaving the old fixture intact if
+generation fails.
+
 Use `--help` for options. Regeneration requires g++; running Go tests does not.
 The default entropy fixtures also test Go's no-context constructor.

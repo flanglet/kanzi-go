@@ -2,14 +2,26 @@
 """Generate RLT golden encodings with the independent C++ implementation."""
 import argparse
 import json
+import os
+import re
 from pathlib import Path
 import subprocess
 import tempfile
 
+def output_filename(value):
+    # Output belongs to this fixture directory, never to an arbitrary caller path.
+    if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*\.json", value) is None:
+        raise argparse.ArgumentTypeError("output must be a JSON filename without directory components")
+    return value
+
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--cpp-root", type=Path, required=True, help="path to the kanzi-cpp checkout")
-parser.add_argument("--output", type=Path, default=Path(__file__).with_name("rlt-reference.json"), help="destination fixture JSON")
+parser.add_argument("--output", type=output_filename, default="rlt-reference.json", help="JSON filename in this testdata directory (default: %(default)s)")
 args = parser.parse_args()
+output_dir = Path(__file__).resolve().parent
+output_path = output_dir / args.output
+if output_path.is_symlink():
+    parser.error("output must not be a symbolic link")
 cases = []
 
 def add(name, entropy, segments):
@@ -80,4 +92,14 @@ with tempfile.TemporaryDirectory(prefix="rlt-reference-") as tmp:
         (tmp/"input").write_bytes(data)
         accepted, read, written, encoded = subprocess.check_output([str(tmp/"reference"),case["entropy"],str(tmp/"input")], text=True).split()
         case.update(accepted=accepted=="1", read=int(read), written=int(written), encoded=encoded)
-args.output.write_text(json.dumps(cases, indent=2)+"\n")
+# Replace the directory entry rather than following an existing file or link.
+# A failed generation leaves the previous fixture intact.
+with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=output_dir,
+                                 prefix=".rlt-reference-", suffix=".json", delete=False) as output:
+    temporary_output = Path(output.name)
+    try:
+        output.write(json.dumps(cases, indent=2)+"\n")
+        output.close()
+        os.replace(temporary_output, output_path)
+    finally:
+        temporary_output.unlink(missing_ok=True)
