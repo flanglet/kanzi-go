@@ -17,20 +17,21 @@ package transform
 
 import (
 	"bytes" // Added for bytes.Repeat and bytes.Equal
+	"encoding/binary"
 	"fmt"
 	"math/rand"
 	"testing"
-	"time"
 
 	kanzi "github.com/flanglet/kanzi-go/v2"
 )
 
 // transformTestCase holds data for a single test case for testTransformCorrectness.
 type transformTestCase struct {
-	name      string
-	inputData []byte
-	rng       int  // Specific rng value for this test case, if different from default.
-	skip      bool // Flag to skip this test case if necessary
+	name        string
+	inputData   []byte
+	rng         int    // Specific rng value for this test case, if different from default.
+	skip        bool   // Flag to skip this test case if necessary
+	expectation string // "success", "reject", or "" for data-dependent selection
 }
 
 // specificTransformTestCase holds data for specific codec tests.
@@ -44,7 +45,7 @@ type specificTransformTestCase struct {
 func getTransform(name string) (kanzi.ByteTransform, error) {
 	ctx := make(map[string]any)
 	ctx["transform"] = name
-	ctx["bsVersion"] = uint(7)
+	ctx["bsVersion"] = uint(8)
 
 	switch name {
 	case "LZ":
@@ -73,6 +74,8 @@ func getTransform(name string) (kanzi.ByteTransform, error) {
 	case "NONE":
 		res, err := NewNullTransformWithCtx(&ctx)
 		return res, err
+	case "FRZRLT":
+		return NewFRZRLTWithCtx(&ctx)
 	case "ZRLT":
 		res, err := NewZRLTWithCtx(&ctx)
 		return res, err
@@ -423,6 +426,128 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 			t.Fatalf("round-trip mismatch for codec %d", encType)
 		}
 	}
+
+	// Verify TextCodec2 v8 expanded 2-byte index range (0xC0..0xEF, indices 8255..12350)
+	// vs v7 (where 0xE0..0xEF is rejected and indices >= 8255 use 3 bytes).
+	{
+		var vocab bytes.Buffer
+		vocab.Grow(1024 * 256)
+
+		for pass := 0; pass < 2; pass++ {
+			for w := 0; w < 18000; w++ {
+				var word [7]byte
+				n := w
+				for k := 0; k < 5; k++ {
+					word[k] = byte('a' + (n % 26))
+					n /= 26
+				}
+				if (w & 7) == 7 {
+					word[5] = '.'
+				} else {
+					word[5] = ','
+				}
+				if (w & 15) == 15 {
+					word[6] = '\n'
+				} else {
+					word[6] = ' '
+				}
+				vocab.Write(word[:])
+			}
+		}
+
+		src := vocab.Bytes()
+		ctx7 := map[string]any{"textcodec": 2, "bsVersion": uint(7), "blockSize": uint(4 * 1024 * 1024)}
+		ctx8 := map[string]any{"textcodec": 2, "bsVersion": uint(8), "blockSize": uint(4 * 1024 * 1024)}
+		enc7, err := NewTextCodecWithCtx(&ctx7)
+		if err != nil {
+			t.Fatalf("enc7 init failed: %v", err)
+		}
+		enc8, err := NewTextCodecWithCtx(&ctx8)
+		if err != nil {
+			t.Fatalf("enc8 init failed: %v", err)
+		}
+
+		out7 := make([]byte, len(src))
+		out8 := make([]byte, len(src))
+		_, written7, err := enc7.Forward(src, out7)
+		if err != nil {
+			t.Fatalf("TextCodec2 v7 forward failed: %v", err)
+		}
+		_, written8, err := enc8.Forward(src, out8)
+		if err != nil {
+			t.Fatalf("TextCodec2 v8 forward failed: %v", err)
+		}
+
+		if written8 >= written7 {
+			t.Fatalf("TextCodec2 v8 did not use 2-byte 0xE0..0xEF range (%d vs %d)", written8, written7)
+		}
+
+		dec7 := make([]byte, len(src))
+		dec8 := make([]byte, len(src))
+		if _, w7, err := enc7.Inverse(out7[:written7], dec7); err != nil || int(w7) != len(src) || !bytes.Equal(src, dec7) {
+			t.Fatalf("TextCodec2 v7 large-vocabulary round-trip failed: %v", err)
+		}
+		if _, w8, err := enc8.Inverse(out8[:written8], dec8); err != nil || int(w8) != len(src) || !bytes.Equal(src, dec8) {
+			t.Fatalf("TextCodec2 v8 large-vocabulary round-trip failed: %v", err)
+		}
+		if _, _, err := enc7.Inverse(out8[:written8], dec7); err == nil {
+			t.Fatal("TextCodec2 v7 decoder should reject 0xE0..0xEF word index byte")
+		}
+	}
+
+	// Verify TextCodec1 v7 and v8 round-trips across 1-byte, 2-byte, and 3-byte
+	// word indices (both exact-case and flipped-case) and all 6 literal escape bytes.
+	{
+		var vocab bytes.Buffer
+		vocab.Grow(1024 * 256)
+		escChars := [6]byte{0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F}
+
+		for pass := 0; pass < 2; pass++ {
+			for w := 0; w < 22000; w++ {
+				var word [7]byte
+				n := w
+				for k := 0; k < 5; k++ {
+					word[k] = byte('a' + (n % 26))
+					n /= 26
+				}
+				if pass == 1 && (w&1) != 0 {
+					word[0] -= 'a' - 'A'
+				}
+				if (w & 31) == 0 {
+					word[5] = escChars[(w>>5)%6]
+				} else {
+					word[5] = ','
+				}
+				if (w & 15) == 15 {
+					word[6] = '\n'
+				} else {
+					word[6] = ' '
+				}
+				vocab.Write(word[:])
+			}
+		}
+
+		src := vocab.Bytes()
+
+		for ver := uint(7); ver <= 8; ver++ {
+			ctx := map[string]any{"textcodec": 1, "bsVersion": ver, "blockSize": uint(4 * 1024 * 1024)}
+			codec, err := NewTextCodecWithCtx(&ctx)
+			if err != nil {
+				t.Fatalf("TextCodec1 v%d init failed: %v", ver, err)
+			}
+
+			out := make([]byte, codec.MaxEncodedLen(len(src)))
+			_, written, err := codec.Forward(src, out)
+			if err != nil {
+				t.Fatalf("TextCodec1 v%d large-vocabulary forward failed: %v", ver, err)
+			}
+
+			dec := make([]byte, len(src))
+			if _, w, err := codec.Inverse(out[:written], dec); err != nil || int(w) != len(src) || !bytes.Equal(src, dec) {
+				t.Fatalf("TextCodec1 v%d large-vocabulary round-trip failed: %v", ver, err)
+			}
+		}
+	}
 }
 
 func TestROLZInverseLiteralOnlyChunkAfterCompressedChunk(t *testing.T) {
@@ -525,8 +650,33 @@ func TestROLZXDNARoundTrip(t *testing.T) {
 	}
 }
 
+func TestROLZIncompressibleRejectsCleanly(t *testing.T) {
+	raw := make([]byte, 700)
+	s := uint32(0x12345678)
+
+	for i := range raw {
+		s = s*1664525 + 1013904223
+		raw[i] = byte(s >> 24)
+	}
+
+	for _, name := range []string{"ROLZ", "ROLZX"} {
+		for length := 648; length <= 660; length++ {
+			fwd, err := getTransform(name)
+			if err != nil {
+				t.Fatalf("create %s transform: %v", name, err)
+			}
+
+			dst := make([]byte, fwd.MaxEncodedLen(length))
+			if _, _, err := fwd.Forward(raw[:length], dst); err == nil {
+				t.Fatalf("%s forward unexpectedly succeeded on incompressible block (len=%d)", name, length)
+			}
+		}
+	}
+}
+
 // generateTransformTestCases creates the suite of generic test cases.
 func generateTransformTestCases(transformName string) []transformTestCase {
+	rng := rand.New(rand.NewSource(0x4B414E5A)) // Fixed seed for reproducible cases.
 	testCases := []transformTestCase{}
 	defaultRng := 256
 
@@ -563,7 +713,7 @@ func generateTransformTestCases(transformName string) []transformTestCase {
 			currentRng = 5
 		}
 		for j := range input {
-			val := byte(rand.Intn(currentRng))
+			val := byte(rng.Intn(currentRng))
 			if val >= 33 {
 				val = 0
 			}
@@ -581,11 +731,11 @@ func generateTransformTestCases(transformName string) []transformTestCase {
 		input6[i] = 0
 	}
 	for i := 20; i < len(input6); i++ {
-		input6[i] = byte(rand.Intn(currentRng6))
+		input6[i] = byte(rng.Intn(currentRng6))
 	}
 	testCases = append(testCases, transformTestCase{name: "Original_Random_WithInitialZeros_6_size512", inputData: input6, rng: currentRng6})
 
-	rndGen := rand.New(rand.NewSource(time.Now().UnixNano()))
+	rndGen := rand.New(rand.NewSource(0x524C454E))
 	for i := 7; i < 50; i++ {
 		inputNext := make([]byte, 1024)
 		currentRngNext := defaultRng
@@ -604,7 +754,7 @@ func generateTransformTestCases(transformName string) []transformTestCase {
 			if length == 0 {
 				length = 1
 			}
-			val := byte(rand.Intn(currentRngNext))
+			val := byte(rng.Intn(currentRngNext))
 			end := idx + length
 			if end > len(inputNext) {
 				end = len(inputNext)
@@ -619,12 +769,39 @@ func generateTransformTestCases(transformName string) []transformTestCase {
 		}
 		testCases = append(testCases, transformTestCase{name: fmt.Sprintf("Original_RandomLengthsRandomValues_%d_size1024", i), inputData: inputNext, rng: currentRngNext})
 	}
+	required := bytes.Repeat([]byte{0}, 8192)
+	switch transformName {
+	case "TEXT":
+		required = makeTextInput(4 * _TC_MIN_BLOCK_SIZE)
+	case "UTF":
+		required = makeUTFInput(4 * _UTF_MIN_BLOCKSIZE)
+	case "EXE":
+		required = createPEBlock(_EXE_WIN_X86_ARCH)
+		fillX86Code(required, 512, 4096)
+	case "MM":
+		// Slowly changing samples make a useful delta transform.
+		for i := range required {
+			required[i] = byte(i / 4)
+		}
+	}
+	testCases = append(testCases, transformTestCase{
+		name: "RequiredSuccess", inputData: required, expectation: "success",
+	})
+	switch transformName {
+	case "LZ", "LZX", "LZP", "ROLZ", "ROLZX", "ALIAS", "RLT", "MM", "EXE", "TEXT", "UTF":
+		testCases = append(testCases, transformTestCase{
+			name: "RequiredRejectBelowMinimum", inputData: []byte{7}, expectation: "reject",
+		})
+	}
+
 	return testCases
 }
 
 // testTransformCorrectness is the generic test function.
 func testTransformCorrectness(transformName string, t *testing.T) {
+	t.Log("input RNG seeds: 0x4B414E5A, 0x524C454E")
 	testCases := generateTransformTestCases(transformName)
+	successes := 0
 
 	if testing.Verbose() {
 		fmt.Println()
@@ -666,6 +843,10 @@ func testTransformCorrectness(transformName string, t *testing.T) {
 				reverseBuf = make([]byte, size+15)
 			}
 
+			for i := range reverseBuf {
+				reverseBuf[i] = 0xA5
+			}
+
 			for i := range output {
 				output[i] = 0xAA
 			}
@@ -686,11 +867,26 @@ func testTransformCorrectness(transformName string, t *testing.T) {
 
 			srcIdx, dstIdx, errFwd := fwdTransform.Forward(input, output)
 
-			if errFwd != nil {
-				if testing.Verbose() {
-					fmt.Printf("Forward transform error or skip for %s: %v (src: %d, dst: %d) ", transformName, errFwd, srcIdx, dstIdx)
+			if srcIdx > uint(size) || dstIdx > uint(len(output)) {
+				t_run.Fatalf("invalid forward counts: read=%d written=%d", srcIdx, dstIdx)
+			}
+			if currentTestCase.expectation == "reject" {
+				if errFwd == nil {
+					t_run.Fatal("expected forward rejection")
 				}
 				return
+			}
+			if errFwd != nil {
+				if currentTestCase.expectation == "success" {
+					t_run.Fatalf("required encoding rejected: %v", errFwd)
+				}
+				t_run.Skipf("data-dependent transform rejection: %v", errFwd)
+			}
+			if srcIdx != uint(size) || (size > 0 && dstIdx == 0) {
+				t_run.Fatalf("incomplete encoding: read=%d written=%d input=%d", srcIdx, dstIdx, size)
+			}
+			if size > 0 {
+				successes++
 			}
 
 			dataToDecode := output[0:dstIdx]
@@ -724,17 +920,19 @@ func testTransformCorrectness(transformName string, t *testing.T) {
 				return
 			}
 
-			_, _, errInv := invTransform.Inverse(dataToDecode, reverseBuf)
-
+			read, written, errInv := invTransform.Inverse(dataToDecode, reverseBuf)
 			if errInv != nil {
-				if len(dataToDecode) == 0 && size == 0 {
-					if testing.Verbose() {
-						fmt.Printf("Inverse transform error for %s with empty input: %v. This may be acceptable.  ", transformName, errInv)
-					}
-				} else {
-					t_run.Errorf("Decoding error for %s: %v. Input to Inverse was %d bytes.", transformName, errInv, len(dataToDecode))
-					return
-				}
+				t_run.Fatalf("inverse failed: %v", errInv)
+			}
+			wantRead := dstIdx
+			if size > 0 && (transformName == "LZ" || transformName == "LZX") {
+				// V8 inverse returns the end of its separate match stream.
+				wantRead = uint(binary.LittleEndian.Uint32(dataToDecode[0:])) +
+					uint(binary.LittleEndian.Uint32(dataToDecode[4:])) +
+					uint(binary.LittleEndian.Uint32(dataToDecode[8:]))
+			}
+			if read != wantRead || written != uint(size) {
+				t_run.Fatalf("incomplete inverse: read=%d want=%d written=%d want=%d", read, wantRead, written, size)
 			}
 
 			reverse = reverseBuf[:size]
@@ -794,6 +992,10 @@ func testTransformCorrectness(transformName string, t *testing.T) {
 			}
 		})
 	}
+	if successes == 0 {
+		t.Error("no successful nonempty encoding")
+	}
+
 	if testing.Verbose() {
 		fmt.Println()
 	}
@@ -916,6 +1118,9 @@ func runSpecificTransformTest(t *testing.T, tc specificTransformTestCase) {
 
 // TestLZCodecSpecifics provides targeted tests for LZ, LZX, and LZP codecs.
 func TestLZCodecSpecifics(t *testing.T) {
+	const seed = 0x4C5A
+	t.Logf("seed=%d", seed)
+	rng := rand.New(rand.NewSource(seed))
 	lzTransforms := []string{"LZ", "LZX", "LZP", "LZF"}
 
 	baseTestCases := []struct {
@@ -951,7 +1156,7 @@ func TestLZCodecSpecifics(t *testing.T) {
 			input: func() []byte {
 				data := make([]byte, 1024)
 				for i := range data {
-					data[i] = byte(rand.Intn(256))
+					data[i] = byte(rng.Intn(256))
 				}
 				return data
 			}(),
@@ -1068,12 +1273,12 @@ func TestLZFDecoderValidation(t *testing.T) {
 		t.Fatalf("create LZF codec: %v", err)
 	}
 
-	validPayload := append([]byte{39}, bytes.Repeat([]byte{0x5A}, 24)...)
+	validPayload := append([]byte{23}, bytes.Repeat([]byte{0x5A}, 24)...)
 	valid := makeLZFTestStream(24, 0x08, validPayload)
 	badFlags := append([]byte(nil), valid...)
 	badFlags[4] |= 0x20
-	shortLiterals := makeLZFTestStream(24, 0x08, append([]byte{39}, bytes.Repeat([]byte{0x5A}, 23)...))
-	badDistance := makeLZFTestStream(24, 0x08, []byte{0})
+	shortLiterals := makeLZFTestStream(24, 0x08, append([]byte{23}, bytes.Repeat([]byte{0x5A}, 23)...))
+	badDistance := makeLZFTestStream(24, 0x08, []byte{0x30})
 
 	cases := []struct {
 		name   string
@@ -1408,5 +1613,67 @@ func TestLZPX(t *testing.T) {
 
 	if _, _, err = codec.Inverse(truncExt[:44], truncExtOut); err == nil {
 		t.Fatal("LZPX overlong LEB128 validation failed")
+	}
+}
+
+// Fixed structural truncations complement the targeted malformed-token tests.
+// Unframed transforms may accept a prefix as a shorter valid block; every case
+// must still return bounded counts and respect the destination slice.
+func TestDecoderTruncatedPrefixes(t *testing.T) {
+	for _, name := range []string{"RLT", "FRZRLT", "LZ", "LZX", "LZP", "LZF", "TEXT", "UTF"} {
+		t.Run(name, func(t *testing.T) {
+			src := bytes.Repeat([]byte{7}, 4096)
+			if name == "TEXT" {
+				src = makeTextInput(4096)
+			}
+			if name == "UTF" {
+				src = makeUTFInput(4096)
+			}
+			enc, err := getTransform(name)
+			if err != nil {
+				t.Fatal(err)
+			}
+			encoded := make([]byte, enc.MaxEncodedLen(len(src)))
+			n, m, err := enc.Forward(src, encoded)
+			if err != nil || n != uint(len(src)) {
+				t.Fatalf("seed forward=(%d,%d,%v)", n, m, err)
+			}
+			cuts := map[int]bool{int(m) / 2: true}
+			for i := 1; i < min(int(m), 20); i++ {
+				cuts[i] = true
+			}
+			for i := max(1, int(m)-8); i < int(m); i++ {
+				cuts[i] = true
+			}
+			for cut := 1; cut < int(m); cut++ {
+				if !cuts[cut] {
+					continue
+				}
+				t.Run(fmt.Sprintf("cut%d", cut), func(t *testing.T) {
+					dec, err := getTransform(name)
+					if err != nil {
+						t.Fatal(err)
+					}
+					// Preserve documented fixed-width source/destination guards for LZ codecs.
+					backing := make([]byte, cut+16)
+					copy(backing, encoded[:cut])
+					padding := 0
+					if name == "LZ" || name == "LZX" {
+						padding = 16
+					} else if name == "LZF" {
+						padding = 15
+					}
+					size := len(src) + padding
+					guard := bytes.Repeat([]byte{0xA5}, size+2)
+					read, written, _ := dec.Inverse(backing[:cut], guard[1:size+1:size+1])
+					if read > uint(cut) || written > uint(size) {
+						t.Fatalf("unbounded counts: read=%d written=%d", read, written)
+					}
+					if guard[0] != 0xA5 || guard[len(guard)-1] != 0xA5 {
+						t.Fatal("wrote outside destination")
+					}
+				})
+			}
+		})
 	}
 }
