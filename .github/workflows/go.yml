@@ -34,4 +34,15 @@ jobs:
         cache: true
 
     - name: Tests
-      run: cd v2 && go test ./...
+      run: cd v2 && go test -count=1 ./...
+
+  race:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6.0.1
+    - uses: actions/setup-go@v6
+      with:
+        go-version-file: 'v2/go.mod'
+        cache: true
+    - name: Race tests
+      run: cd v2 && go test -race -count=1 ./...
