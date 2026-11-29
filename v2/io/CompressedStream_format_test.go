@@ -473,7 +473,7 @@ func TestMalformedStream(t *testing.T) {
 		},
 		{
 			name: "unsupported version",
-			data: buildStreamFixture(t, buildHeaderFixture(t, _BITSTREAM_TYPE, 8, 0, entropyType,
+			data: buildStreamFixture(t, buildHeaderFixture(t, _BITSTREAM_TYPE, 15, 0, entropyType,
 				transformType, 1024, 0, 0, true)),
 			code: kanzi.ERR_STREAM_VERSION,
 			msg:  "cannot read this version",

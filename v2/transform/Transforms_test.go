@@ -25,6 +25,10 @@ import (
 	kanzi "github.com/flanglet/kanzi-go/v2"
 )
 
+// Keep this aligned with the active stream format. Pending v8 codecs and their
+// tests must advance together; v8-only assertions do not apply to v7 releases.
+const transformTestBitstreamVersion = uint(8)
+
 // transformTestCase holds data for a single test case for testTransformCorrectness.
 type transformTestCase struct {
 	name        string
@@ -45,7 +49,7 @@ type specificTransformTestCase struct {
 func getTransform(name string) (kanzi.ByteTransform, error) {
 	ctx := make(map[string]any)
 	ctx["transform"] = name
-	ctx["bsVersion"] = uint(8)
+	ctx["bsVersion"] = transformTestBitstreamVersion
 
 	switch name {
 	case "LZ":
@@ -456,42 +460,42 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 		}
 
 		src := vocab.Bytes()
-		ctx7 := map[string]any{"textcodec": 2, "bsVersion": uint(7), "blockSize": uint(4 * 1024 * 1024)}
-		ctx8 := map[string]any{"textcodec": 2, "bsVersion": uint(8), "blockSize": uint(4 * 1024 * 1024)}
-		enc7, err := NewTextCodecWithCtx(&ctx7)
-		if err != nil {
-			t.Fatalf("enc7 init failed: %v", err)
-		}
-		enc8, err := NewTextCodecWithCtx(&ctx8)
-		if err != nil {
-			t.Fatalf("enc8 init failed: %v", err)
-		}
 
-		out7 := make([]byte, len(src))
-		out8 := make([]byte, len(src))
-		_, written7, err := enc7.Forward(src, out7)
-		if err != nil {
-			t.Fatalf("TextCodec2 v7 forward failed: %v", err)
+		versions := []uint{7}
+		if transformTestBitstreamVersion >= 8 {
+			versions = append(versions, 8)
 		}
-		_, written8, err := enc8.Forward(src, out8)
-		if err != nil {
-			t.Fatalf("TextCodec2 v8 forward failed: %v", err)
+		encoded := make(map[uint][]byte)
+		for _, version := range versions {
+			ctx := map[string]any{"textcodec": 2, "bsVersion": version, "blockSize": uint(4 * 1024 * 1024)}
+			codec, err := NewTextCodecWithCtx(&ctx)
+			if err != nil {
+				t.Fatalf("TextCodec2 v%d init failed: %v", version, err)
+			}
+			out := make([]byte, codec.MaxEncodedLen(len(src)))
+			read, written, err := codec.Forward(src, out)
+			if err != nil || read != uint(len(src)) {
+				t.Fatalf("TextCodec2 v%d forward: read=%d err=%v", version, read, err)
+			}
+			encoded[version] = out[:written]
+			decoded := make([]byte, len(src))
+			n, m, err := codec.Inverse(encoded[version], decoded)
+			if err != nil || n != written || m != uint(len(src)) || !bytes.Equal(src, decoded) {
+				t.Fatalf("TextCodec2 v%d large-vocabulary round-trip: read=%d written=%d err=%v", version, n, m, err)
+			}
 		}
-
-		if written8 >= written7 {
-			t.Fatalf("TextCodec2 v8 did not use 2-byte 0xE0..0xEF range (%d vs %d)", written8, written7)
-		}
-
-		dec7 := make([]byte, len(src))
-		dec8 := make([]byte, len(src))
-		if _, w7, err := enc7.Inverse(out7[:written7], dec7); err != nil || int(w7) != len(src) || !bytes.Equal(src, dec7) {
-			t.Fatalf("TextCodec2 v7 large-vocabulary round-trip failed: %v", err)
-		}
-		if _, w8, err := enc8.Inverse(out8[:written8], dec8); err != nil || int(w8) != len(src) || !bytes.Equal(src, dec8) {
-			t.Fatalf("TextCodec2 v8 large-vocabulary round-trip failed: %v", err)
-		}
-		if _, _, err := enc7.Inverse(out8[:written8], dec7); err == nil {
-			t.Fatal("TextCodec2 v7 decoder should reject 0xE0..0xEF word index byte")
+		if transformTestBitstreamVersion >= 8 {
+			if len(encoded[8]) >= len(encoded[7]) {
+				t.Fatalf("TextCodec2 v8 did not use 2-byte 0xE0..0xEF range (%d vs %d)", len(encoded[8]), len(encoded[7]))
+			}
+			ctx7 := map[string]any{"textcodec": 2, "bsVersion": uint(7)}
+			decoder7, err := NewTextCodecWithCtx(&ctx7)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := decoder7.Inverse(encoded[8], make([]byte, len(src))); err == nil {
+				t.Fatal("TextCodec2 v7 decoder should reject 0xE0..0xEF word index byte")
+			}
 		}
 	}
 
@@ -529,7 +533,7 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 
 		src := vocab.Bytes()
 
-		for ver := uint(7); ver <= 8; ver++ {
+		for ver := uint(7); ver <= transformTestBitstreamVersion; ver++ {
 			ctx := map[string]any{"textcodec": 1, "bsVersion": ver, "blockSize": uint(4 * 1024 * 1024)}
 			codec, err := NewTextCodecWithCtx(&ctx)
 			if err != nil {
@@ -926,7 +930,7 @@ func testTransformCorrectness(transformName string, t *testing.T) {
 			}
 			wantRead := dstIdx
 			if size > 0 && (transformName == "LZ" || transformName == "LZX") {
-				// V8 inverse returns the end of its separate match stream.
+				// LZ inverse returns the end of its separate match stream.
 				wantRead = uint(binary.LittleEndian.Uint32(dataToDecode[0:])) +
 					uint(binary.LittleEndian.Uint32(dataToDecode[4:])) +
 					uint(binary.LittleEndian.Uint32(dataToDecode[8:]))
@@ -1273,12 +1277,18 @@ func TestLZFDecoderValidation(t *testing.T) {
 		t.Fatalf("create LZF codec: %v", err)
 	}
 
-	validPayload := append([]byte{23}, bytes.Repeat([]byte{0x5A}, 24)...)
+	// V7 literals encode length+15 and repeat matches use 0x00..0x0F.
+	// V8 literals encode length-1 and repeat matches use 0x30..0x3F.
+	literalToken, repeatToken := byte(24+15), byte(0)
+	if transformTestBitstreamVersion >= 8 {
+		literalToken, repeatToken = 24-1, 0x30
+	}
+	validPayload := append([]byte{literalToken}, bytes.Repeat([]byte{0x5A}, 24)...)
 	valid := makeLZFTestStream(24, 0x08, validPayload)
 	badFlags := append([]byte(nil), valid...)
 	badFlags[4] |= 0x20
-	shortLiterals := makeLZFTestStream(24, 0x08, append([]byte{23}, bytes.Repeat([]byte{0x5A}, 23)...))
-	badDistance := makeLZFTestStream(24, 0x08, []byte{0x30})
+	shortLiterals := makeLZFTestStream(24, 0x08, append([]byte{literalToken}, bytes.Repeat([]byte{0x5A}, 23)...))
+	badDistance := makeLZFTestStream(24, 0x08, []byte{repeatToken})
 
 	cases := []struct {
 		name   string
