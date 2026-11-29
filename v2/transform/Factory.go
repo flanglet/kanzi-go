@@ -50,7 +50,14 @@ const (
 	DNA_TYPE    = uint64(19) // DNA Alias Codec
 	LZF_TYPE    = uint64(20) // Lempel Ziv Fast
 	LZPX_TYPE   = uint64(21) // Lempel Ziv Predict Extra
-	RESERVED5   = uint64(22) // Reserved
+	FRZRLT_TYPE = uint64(22) // Fused Rank Zero Length
+	RESERVED1   = uint64(23) // Reserved
+	RESERVED2   = uint64(24) // Reserved
+	RESERVED3   = uint64(25) // Reserved
+	RESERVED4   = uint64(26) // Reserved
+	RESERVED5   = uint64(27) // Reserved
+	RESERVED6   = uint64(28) // Reserved
+	RESERVED7   = uint64(29) // Reserved
 )
 
 // New creates a new instance of ByteTransformSequence based on the provided
@@ -194,6 +201,9 @@ func newToken(ctx *map[string]any, functionType uint64) (kanzi.ByteTransform, er
 		(*ctx)["sbrt"] = SBRT_MODE_MTF
 		return NewSBRTWithCtx(ctx)
 
+	case FRZRLT_TYPE:
+		return NewFRZRLTWithCtx(ctx)
+
 	case ZRLT_TYPE:
 		return NewZRLTWithCtx(ctx)
 
@@ -287,6 +297,9 @@ func getByteFunctionNameToken(functionType uint64) (string, error) {
 
 	case MM_TYPE:
 		return "MM", nil
+
+	case FRZRLT_TYPE:
+		return "FRZRLT", nil
 
 	case ZRLT_TYPE:
 		return "ZRLT", nil
@@ -409,6 +422,9 @@ func getByteFunctionTypeToken(name string) (uint64, error) {
 
 	case "MTFT":
 		return MTFT_TYPE, nil
+
+	case "FRZRLT":
+		return FRZRLT_TYPE, nil
 
 	case "ZRLT":
 		return ZRLT_TYPE, nil
