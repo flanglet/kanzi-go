@@ -19,7 +19,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"sort"
 
 	kanzi "github.com/flanglet/kanzi-go/v2"
 	internal "github.com/flanglet/kanzi-go/v2/internal"
@@ -47,7 +46,8 @@ func generateCanonicalCodes(sizes []byte, codes []uint16, symbols []int, maxSymb
 	}
 
 	if count > 1 {
-		var present [256]bool
+		sorted := true
+		prev := -1
 		var offsets [_HUF_MAX_SYMBOL_SIZE_V4 + 1]uint16
 
 		for _, s := range symbols {
@@ -65,11 +65,8 @@ func generateCanonicalCodes(sizes []byte, codes []uint16, symbols []int, maxSymb
 				return -1, fmt.Errorf("Could not generate Huffman codes: max code length (%d bits) exceeded", maxSymbolSize)
 			}
 
-			if present[s] {
-				return -1, errors.New("Could not generate Huffman codes: duplicate symbol")
-			}
-
-			present[s] = true
+			sorted = sorted && s > prev
+			prev = s
 			offsets[length]++
 		}
 
@@ -81,12 +78,34 @@ func generateCanonicalCodes(sizes []byte, codes []uint16, symbols []int, maxSymb
 			offset += n
 		}
 
-		// Scanning symbols in value order preserves the previous tie break.
-		for s := 0; s < 256; s++ {
-			if present[s] {
+		if sorted {
+			var tmp [256]int
+
+			for _, s := range symbols {
 				length := sizes[s]
-				symbols[offsets[length]] = s
+				tmp[offsets[length]] = s
 				offsets[length]++
+			}
+
+			copy(symbols, tmp[:count])
+		} else {
+			var present [256]bool
+
+			for _, s := range symbols {
+				if present[s] {
+					return -1, errors.New("Could not generate Huffman codes: duplicate symbol")
+				}
+
+				present[s] = true
+			}
+
+			// Scanning symbols in value order preserves the tie break.
+			for s, found := range &present {
+				if found {
+					length := sizes[s]
+					symbols[offsets[length]] = s
+					offsets[length]++
+				}
 			}
 		}
 	}
@@ -215,10 +234,7 @@ func (this *HuffmanEncoder) updateFrequencies(freqs []int) (int, error) {
 		}
 
 		if maxCodeLen > _HUF_MAX_SYMBOL_SIZE_V4 {
-			// Attempt to limit codes max width
-			if maxCodeLen, err = this.limitCodeLengths(symbols, freqs, sizes[:], ranks[0:count]); err != nil {
-				return count, err
-			}
+			maxCodeLen = limitCodeLengths(freqs, sizes[:], ranks[:count])
 		}
 
 		if maxCodeLen > _HUF_MAX_SYMBOL_SIZE_V4 {
@@ -228,6 +244,8 @@ func (this *HuffmanEncoder) updateFrequencies(freqs []int) (int, error) {
 				sizes[alphabet[i]] = 8
 			}
 		} else {
+			copy(ranks[:], symbols)
+
 			if _, err = generateCanonicalCodes(sizes[:], this.codes[:], ranks[0:count], _HUF_MAX_SYMBOL_SIZE_V4); err != nil {
 				return count, err
 			}
@@ -256,102 +274,183 @@ func (this *HuffmanEncoder) updateFrequencies(freqs []int) (int, error) {
 	return count, nil
 }
 
-func (this *HuffmanEncoder) limitCodeLengths(symbols []int, freqs []int, sizes []byte, ranks []int) (int, error) {
-	n := 0
-	debt := 0
+func limitCodeLengths(freqs []int, sizes []byte, ranks []int) int {
+	const maxLen = _HUF_MAX_SYMBOL_SIZE_V4
+	kraftSum := 0
 
-	// Fold over-the-limit sizes, skip at-the-limit sizes => incur bit debt
-	for sizes[ranks[n]] >= _HUF_MAX_SYMBOL_SIZE_V4 {
-		debt += (int(sizes[ranks[n]]) - _HUF_MAX_SYMBOL_SIZE_V4)
-		sizes[ranks[n]] = _HUF_MAX_SYMBOL_SIZE_V4
-		n++
+	// Clamp lengths and sum Kraft weights in units of 2^-maxLen.
+	for _, s := range ranks {
+		sizes[s] = min(sizes[s], maxLen)
+		kraftSum += 1 << (maxLen - sizes[s])
 	}
 
-	// Check (up to) 6 levels; one slice per size delta
-	q := make([][]int, 6)
-	count := len(ranks)
+	debt := kraftSum - (1 << maxLen)
 
-	for n < count {
-		idx := _HUF_MAX_SYMBOL_SIZE_V4 - 1 - sizes[ranks[n]]
+	if debt <= 0 {
+		return maxLen
+	}
 
-		if (idx > 5) || (debt < (1 << idx)) {
+	// Repay the excess by lengthening the lowest-cost eligible symbol.
+	for debt > 0 {
+		bestSymbol := -1
+		bestStep := 0
+		bestCost := ^uint64(0)
+
+		for _, s := range ranks {
+			idx := maxLen - 1 - int(sizes[s])
+
+			if idx < 0 {
+				continue
+			}
+
+			step := 1 << idx
+
+			if step > debt {
+				break
+			}
+
+			cost := (uint64(freqs[s]) << (maxLen - 1)) >> idx
+
+			if cost < bestCost {
+				bestCost = cost
+				bestSymbol = s
+				bestStep = step
+			}
+		}
+
+		if bestSymbol < 0 {
+			for _, s := range ranks {
+				if sizes[s] < maxLen {
+					bestSymbol = s
+					bestStep = 1 << (maxLen - 1 - sizes[s])
+					break
+				}
+			}
+		}
+
+		sizes[bestSymbol]++
+		debt -= bestStep
+	}
+
+	// Use any remaining capacity to shorten the highest-frequency eligible symbol.
+	for spare := -debt; spare > 0; {
+		bestSymbol := -1
+		bestStep := 0
+
+		for i := len(ranks) - 1; i >= 0; i-- {
+			s := ranks[i]
+
+			if sizes[s] <= 1 {
+				continue
+			}
+
+			step := 1 << (maxLen - sizes[s])
+
+			if step <= spare {
+				bestSymbol = s
+				bestStep = step
+				break
+			}
+		}
+
+		if bestSymbol < 0 {
 			break
 		}
 
-		q[idx] = append(q[idx], ranks[n])
-		n++
+		sizes[bestSymbol]--
+		spare -= bestStep
 	}
 
-	idx := 5
+	return maxLen
+}
 
-	// Repay bit debt in a "semi optimized" way
-	for (debt > 0) && (idx >= 0) {
-		if (len(q[idx]) == 0) || (debt < (1 << idx)) {
-			idx--
-			continue
+// Sort by increasing frequency, preserving the initial symbol order for ties.
+func sortHuffmanRanks(ranks []int) {
+	if len(ranks) < 24 {
+		for i := 1; i < len(ranks); i++ {
+			rank := ranks[i]
+			j := i
+
+			for j > 0 && ranks[j-1] > rank {
+				ranks[j] = ranks[j-1]
+				j--
+			}
+
+			ranks[j] = rank
 		}
 
-		r := q[idx][0]
-		sizes[r]++
-		debt -= (1 << idx)
-		q[idx] = q[idx][1:]
+		return
 	}
 
-	idx = 0
+	var low, mid [256]int
+	var high [16]int
+	var tmp [256]int
+	maxFreqBits := 0
 
-	// Adjust if necessary
-	for (debt > 0) && (idx < 6) {
-		if len(q[idx]) == 0 {
-			idx++
-			continue
-		}
-
-		r := q[idx][0]
-		sizes[r]++
-		debt -= (1 << idx)
-		q[idx] = q[idx][1:]
+	for _, rank := range ranks {
+		freq := rank >> 8
+		maxFreqBits |= freq
+		low[freq&255]++
+		mid[(freq>>8)&255]++
 	}
 
-	if debt > 0 {
-		// Fallback to slow (more accurate) path if fast path failed to repay the debt
-		var f [256]int
-		var alpha [256]int
-		totalFreq := 0
+	lowOffset, midOffset := 0, 0
 
-		for i := range symbols {
-			f[i] = freqs[symbols[i]]
-			totalFreq += f[i]
-		}
-
-		// Renormalize to a smaller scale
-		if _, err := NormalizeFrequencies(f[:count], alpha[:count], totalFreq, _HUF_MAX_CHUNK_SIZE>>3); err != nil {
-			return 0, err
-		}
-
-		for i := range ranks {
-			freqs[symbols[i]] = f[i]
-			ranks[i] = (f[i] << 8) | symbols[i]
-		}
-
-		return this.computeCodeLengths(sizes, ranks)
+	for i := range &low {
+		low[i], lowOffset = lowOffset, lowOffset+low[i]
+		mid[i], midOffset = midOffset, midOffset+mid[i]
 	}
 
-	return _HUF_MAX_SYMBOL_SIZE_V4, nil
+	for _, rank := range ranks {
+		key := (rank >> 8) & 255
+		tmp[low[key]] = rank
+		low[key]++
+	}
+
+	if maxFreqBits < 256 {
+		copy(ranks, tmp[:len(ranks)])
+		return
+	}
+
+	for _, rank := range tmp[:len(ranks)] {
+		key := (rank >> 16) & 255
+		ranks[mid[key]] = rank
+		mid[key]++
+		high[rank>>24]++
+	}
+
+	if maxFreqBits < 65536 {
+		return
+	}
+
+	offset := 0
+
+	for i := range &high {
+		high[i], offset = offset, offset+high[i]
+	}
+
+	for _, rank := range ranks {
+		key := rank >> 24
+		tmp[high[key]] = rank
+		high[key]++
+	}
+
+	copy(ranks, tmp[:len(ranks)])
 }
 
 // Called only when more than 1 symbol (len(ranks) >= 2)
 func (this *HuffmanEncoder) computeCodeLengths(sizes []byte, ranks []int) (int, error) {
 	var frequencies [256]int
 	freqs := frequencies[0:len(ranks)]
-	sort.Ints(ranks)
+	sortHuffmanRanks(ranks)
+
+	if ranks[0]>>8 == 0 {
+		return 0, errors.New("Could not generate Huffman codes: invalid code length 0")
+	}
 
 	for i := range ranks {
 		freqs[i] = ranks[i] >> 8
 		ranks[i] &= 0xFF
-
-		if freqs[i] == 0 {
-			return 0, errors.New("Could not generate Huffman codes: invalid code length 0")
-		}
 	}
 
 	// See [In-Place Calculation of Minimum-Redundancy Codes]
@@ -479,7 +578,7 @@ func (this *HuffmanEncoder) Write(block []byte) (int, error) {
 	return len(block), nil
 }
 
-// writeOrder1 encodes four independent fragments using the preceding byte as context.
+// writeOrder1 encodes four independent fragments with initial context zero.
 func (this *HuffmanEncoder) writeOrder1(block []byte) (int, error) {
 	if this.freqs == nil {
 		this.freqs = make([]int, _HUF_ORDER1_CONTEXTS*256)
@@ -500,66 +599,78 @@ func (this *HuffmanEncoder) writeOrder1(block []byte) (int, error) {
 		}
 
 		clear(this.freqs)
-		internal.ComputeHistogram(src, this.freqs, false, false)
 		fragSize := sizeChunk / 4
+
+		for j := 0; j < 4; j++ {
+			internal.ComputeHistogram(src[j*fragSize:(j+1)*fragSize], this.freqs, false, false)
+		}
 
 		for ctx := 0; ctx < _HUF_ORDER1_CONTEXTS; ctx++ {
 			base := ctx << 8
+			freqs := this.freqs[base : base+256]
+			hasSymbol := false
 
-			if _, err := this.updateFrequencies(this.freqs[base : base+256]); err != nil {
+			for _, f := range freqs {
+				if f != 0 {
+					hasSymbol = true
+					break
+				}
+			}
+
+			if !hasSymbol {
+				this.bitstream.WriteBits((_FULL_ALPHABET<<1)|_ALPHABET_0, 2)
+				continue
+			}
+
+			if _, err := this.updateFrequencies(freqs); err != nil {
 				return startChunk, err
 			}
 
 			copy(this.codesOrder1[base:base+256], this.codes[:])
 		}
 
-		// At most twelve bits per symbol, plus padding and an eight-byte refill guard.
-		stride := ((fragSize*_HUF_MAX_SYMBOL_SIZE_V4 + 7) >> 3) + 1
-		minBufSize := 4*stride + 8
+		// Give each fragment room for twelve bits per symbol and 64-bit stores.
+		stride := ((fragSize*_HUF_MAX_SYMBOL_SIZE_V4 + 7) >> 3) + 8
+		minBufSize := 4 * stride
 
 		if len(this.buffer) < minBufSize {
 			this.buffer = make([]byte, minBufSize)
 		}
 
 		var nbBits [4]uint32
+		var states [4]uint64
+		var pendingBits, prevs [4]int
+		positions := [4]int{0, stride, 2 * stride, 3 * stride}
+		fragSize4 := fragSize &^ 3
+
+		for i := 0; i < fragSize4; i += 4 {
+			for j := 0; j < 4; j++ {
+				base := j*fragSize + i
+				s0, s1, s2, s3 := int(src[base]), int(src[base+1]), int(src[base+2]), int(src[base+3])
+				c0 := this.codesOrder1[(prevs[j]<<8)|s0]
+				c1 := this.codesOrder1[(s0<<8)|s1]
+				c2 := this.codesOrder1[(s1<<8)|s2]
+				c3 := this.codesOrder1[(s2<<8)|s3]
+				l0, l1, l2, l3 := c0>>12, c1>>12, c2>>12, c3>>12
+				pack01 := (uint64(c0&0x0FFF) << l1) | uint64(c1&0x0FFF)
+				pack23 := (uint64(c2&0x0FFF) << l3) | uint64(c3&0x0FFF)
+				state := (states[j] << (l0 + l1)) | pack01
+				state = (state << (l2 + l3)) | pack23
+				bits := pendingBits[j] + int(l0+l1+l2+l3)
+				pos := positions[j]
+				binary.BigEndian.PutUint64(this.buffer[pos:pos+8], state<<(64-bits))
+				positions[j] += bits >> 3
+				pendingBits[j] = bits & 7
+				states[j] = state
+				prevs[j] = s3
+			}
+		}
 
 		for j := 0; j < 4; j++ {
-			prev := 0
-
-			if j != 0 {
-				prev = int(src[j*fragSize-1])
-			}
-
-			state := uint64(0)
-			bits := 0
-			pos := j * stride
+			prev, state, bits, pos := prevs[j], states[j], pendingBits[j], positions[j]
 			fragStart := j * fragSize
 			fragEnd := fragStart + fragSize
-			end4 := fragStart + (fragSize & ^3)
-
-			for i := fragStart; i < end4; i += 4 {
-				code0 := this.codesOrder1[(prev<<8)|int(src[i])]
-				codeLen0 := int(code0 >> 12)
-				prev = int(src[i])
-				code1 := this.codesOrder1[(prev<<8)|int(src[i+1])]
-				codeLen1 := int(code1 >> 12)
-				prev = int(src[i+1])
-				code2 := this.codesOrder1[(prev<<8)|int(src[i+2])]
-				codeLen2 := int(code2 >> 12)
-				prev = int(src[i+2])
-				code3 := this.codesOrder1[(prev<<8)|int(src[i+3])]
-				codeLen3 := int(code3 >> 12)
-				prev = int(src[i+3])
-
-				pack01 := (uint32(code0&0x0FFF) << uint(codeLen1)) | uint32(code1&0x0FFF)
-				pack23 := (uint32(code2&0x0FFF) << uint(codeLen3)) | uint32(code3&0x0FFF)
-				state = (state << uint(codeLen0+codeLen1)) | uint64(pack01)
-				state = (state << uint(codeLen2+codeLen3)) | uint64(pack23)
-				bits += codeLen0 + codeLen1 + codeLen2 + codeLen3
-				binary.BigEndian.PutUint64(this.buffer[pos:pos+8], state<<uint(64-bits))
-				pos += bits >> 3
-				bits &= 7
-			}
+			end4 := fragStart + fragSize4
 
 			for i := end4; i < fragEnd; i++ {
 				code := this.codesOrder1[(prev<<8)|int(src[i])]
@@ -834,38 +945,39 @@ func (this *HuffmanDecoder) readLengths() (int, error) {
 
 // max(CodeLen) must be <= _HUF_MAX_SYMBOL_SIZE
 func (this *HuffmanDecoder) buildDecodingTable(count int) bool {
-	// Initialize table with non zero value.
-	// If the bitstream is altered, the decoder may access these default table values.
-	// The number of consumed bits cannot be 0.
-	for i := range this.table {
-		this.table[i] = 7
-	}
+	prevEnd := 0
 
-	length := 0
-	shift := this.maxSymbolSize
-	symbols := this.alphabet[0:count]
+	for _, s := range this.alphabet[:count] {
+		length := int(this.sizes[s])
+		width := 1 << (this.maxSymbolSize - length)
+		idx := int(this.codes[s]) * width
+		end := idx + width
 
-	for _, s := range symbols {
-		if this.sizes[s] > byte(length) {
-			length = int(this.sizes[s])
-		}
-
-		// All DECODING_BATCH_SIZE bit values read from the bit stream and
-		// starting with the same prefix point to symbol s
-		idx := this.codes[s] << (shift - length)
-		end := idx + (1 << (shift - length))
-
-		if int(end) > len(this.table) {
+		if idx < prevEnd || end > len(this.table) {
 			return false
 		}
 
-		// code -> size, symbol
-		val := (uint16(s) << 8) | uint16(this.sizes[s])
-		t := this.table[idx:end]
+		// Unused prefixes must consume a nonzero number of bits.
+		gap := this.table[prevEnd:idx]
 
-		for j := range t {
-			t[j] = val
+		for i := range gap {
+			gap[i] = 7
 		}
+
+		val := (uint16(s) << 8) | uint16(length)
+		entries := this.table[idx:end]
+
+		for i := range entries {
+			entries[i] = val
+		}
+
+		prevEnd = end
+	}
+
+	tail := this.table[prevEnd:]
+
+	for i := range tail {
+		tail[i] = 7
 	}
 
 	return true
@@ -998,8 +1110,6 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 			continue
 		}
 
-		clear(this.tablesOrder1)
-
 		for ctx := 0; ctx < _HUF_ORDER1_CONTEXTS; ctx++ {
 			count, err := this.readLengths()
 
@@ -1009,26 +1119,39 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 
 			table := this.tablesOrder1[ctx<<_HUF_MAX_SYMBOL_SIZE_V4 : (ctx+1)<<_HUF_MAX_SYMBOL_SIZE_V4]
 
+			if count == 0 {
+				if table[0] != 0 {
+					clear(table)
+				}
+
+				continue
+			}
+
+			prevEnd := 0
+
 			for i := 0; i < count; i++ {
 				sym := this.alphabet[i]
 				length := int(this.sizes[sym])
-				begin := int(this.codes[sym]) << (_HUF_MAX_SYMBOL_SIZE_V4 - length)
-				end := begin + (1 << (_HUF_MAX_SYMBOL_SIZE_V4 - length))
+				width := 1 << (_HUF_MAX_SYMBOL_SIZE_V4 - length)
+				begin := int(this.codes[sym]) * width
+				end := begin + width
 
-				if end > 1<<_HUF_MAX_SYMBOL_SIZE_V4 {
-					return startChunk, errors.New("Invalid bitstream: incorrect Huffman symbol size")
+				if begin < prevEnd || end > len(table) {
+					return startChunk, errors.New("Invalid bitstream: incorrect Huffman code")
 				}
 
+				clear(table[prevEnd:begin])
 				val := uint16((sym << 8) | length)
+				entries := table[begin:end]
 
-				for k := begin; k < end; k++ {
-					if table[k] != 0 {
-						return startChunk, errors.New("Invalid bitstream: duplicate Huffman code")
-					}
-
-					table[k] = val
+				for k := range entries {
+					entries[k] = val
 				}
+
+				prevEnd = end
 			}
+
+			clear(table[prevEnd:])
 		}
 
 		fragSize := sizeChunk / 4
@@ -1042,104 +1165,57 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 			}
 		}
 
-		minBufSize := ((fragSize*_HUF_MAX_SYMBOL_SIZE_V4 + 7) >> 3) + 8
+		stride := ((fragSize*_HUF_MAX_SYMBOL_SIZE_V4 + 7) >> 3) + 8
+		minBufSize := 4 * stride
 
 		if len(this.buffer) < minBufSize {
 			this.buffer = make([]byte, minBufSize)
 		}
 
-		for j := 0; j < 4; j++ {
+		var states [4]uint64
+		var bits [4]uint8
+		var prevs [4]int
+		positions := [4]int{0, stride, 2 * stride, 3 * stride}
+
+		for j, pos := range positions {
 			payloadBytes := int((nbBits[j] + 7) >> 3)
-			this.bitstream.ReadArray(this.buffer, uint(nbBits[j]))
-			clear(this.buffer[payloadBytes : payloadBytes+8])
+			this.bitstream.ReadArray(this.buffer[pos:pos+payloadBytes], uint(nbBits[j]))
+			clear(this.buffer[pos+payloadBytes : pos+payloadBytes+8])
+		}
 
-			consumed := uint32(0)
-			idx := 0
-			state := uint64(0)
-			bits := uint8(0)
-			prev := 0
+		invalid := false
 
-			if j != 0 {
-				prev = int(dst[j*fragSize-1])
+		// Refill each fragment once per group of up to four symbols.
+		for i := 0; i < fragSize; i += 4 {
+			for j := 0; j < 4; j++ {
+				bits[j] = this.readState(&states[j], &positions[j], &bits[j])
 			}
 
-			fragStart := j * fragSize
-			fragEnd := fragStart + fragSize
-			i := fragStart
-
-			for i < fragEnd-4 {
-				bs := this.readState(&state, &idx, &bits)
-				val0 := this.tablesOrder1[(prev<<_HUF_MAX_SYMBOL_SIZE_V4)|int((state>>bs)&_HUF_DECODING_MASK_V4)]
-				len0 := uint32(val0 & 255)
-
-				if len0 == 0 || consumed+len0 > nbBits[j] {
-					return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
+			for k := i; k < min(i+4, fragSize); k++ {
+				for j := 0; j < 4; j++ {
+					prefix := int((states[j] >> bits[j]) & _HUF_DECODING_MASK_V4)
+					val := this.tablesOrder1[(prevs[j]<<_HUF_MAX_SYMBOL_SIZE_V4)|prefix]
+					length := uint8(val)
+					invalid = invalid || length == 0
+					bits[j] -= length
+					prevs[j] = int(val >> 8)
+					dst[j*fragSize+k] = byte(prevs[j])
 				}
-
-				bs -= uint8(len0)
-				prev = int(val0 >> 8)
-				dst[i] = byte(prev)
-				i++
-
-				val1 := this.tablesOrder1[(prev<<_HUF_MAX_SYMBOL_SIZE_V4)|int((state>>bs)&_HUF_DECODING_MASK_V4)]
-				len1 := uint32(val1 & 255)
-
-				if len1 == 0 || consumed+len0+len1 > nbBits[j] {
-					return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
-				}
-
-				bs -= uint8(len1)
-				prev = int(val1 >> 8)
-				dst[i] = byte(prev)
-				i++
-
-				val2 := this.tablesOrder1[(prev<<_HUF_MAX_SYMBOL_SIZE_V4)|int((state>>bs)&_HUF_DECODING_MASK_V4)]
-				len2 := uint32(val2 & 255)
-
-				if len2 == 0 || consumed+len0+len1+len2 > nbBits[j] {
-					return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
-				}
-
-				bs -= uint8(len2)
-				prev = int(val2 >> 8)
-				dst[i] = byte(prev)
-				i++
-
-				val3 := this.tablesOrder1[(prev<<_HUF_MAX_SYMBOL_SIZE_V4)|int((state>>bs)&_HUF_DECODING_MASK_V4)]
-				len3 := uint32(val3 & 255)
-
-				if len3 == 0 || consumed+len0+len1+len2+len3 > nbBits[j] {
-					return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
-				}
-
-				bs -= uint8(len3)
-				prev = int(val3 >> 8)
-				dst[i] = byte(prev)
-				i++
-				consumed += len0 + len1 + len2 + len3
-				bits = bs + _HUF_MAX_SYMBOL_SIZE_V4
 			}
 
-			bs := this.readState(&state, &idx, &bits)
-
-			for i < fragEnd {
-				val := this.tablesOrder1[(prev<<_HUF_MAX_SYMBOL_SIZE_V4)|int((state>>bs)&_HUF_DECODING_MASK_V4)]
-				length := uint32(val & 255)
-
-				if length == 0 || consumed+length > nbBits[j] {
-					return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
-				}
-
-				bs -= uint8(length)
-				prev = int(val >> 8)
-				dst[i] = byte(prev)
-				i++
-				consumed += length
+			for j := range &bits {
+				bits[j] += _HUF_MAX_SYMBOL_SIZE_V4
 			}
+		}
 
-			used := (idx << 3) - (int(int8(bs)) + _HUF_MAX_SYMBOL_SIZE_V4)
+		if invalid {
+			return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
+		}
 
-			if consumed != nbBits[j] || used != int(nbBits[j]) {
+		for j, pos := range positions {
+			used := ((pos - j*stride) << 3) - int(bits[j])
+
+			if used != int(nbBits[j]) {
 				return startChunk, errors.New("Invalid bitstream: incorrect Huffman stream size")
 			}
 		}
