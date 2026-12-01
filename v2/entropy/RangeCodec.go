@@ -38,15 +38,12 @@ const (
 
 // RangeEncoder a Order 0 Range Entropy Encoder
 type RangeEncoder struct {
-	low       uint64
-	rng       uint64
 	alphabet  [256]int
 	freqs     [256]int
-	cumFreqs  [257]uint64
+	cumFreqs  [257]uint16
 	bitstream kanzi.OutputBitStream
 	chunkSize uint
 	logRange  uint
-	shift     uint
 }
 
 // NewRangeEncoder creates a new instance of RangeEncoder
@@ -87,7 +84,6 @@ func NewRangeEncoder(bs kanzi.OutputBitStream, args ...uint) (*RangeEncoder, err
 	this.bitstream = bs
 	this.alphabet = [256]int{}
 	this.freqs = [256]int{}
-	this.cumFreqs = [257]uint64{}
 	this.logRange = logRange
 	this.chunkSize = chkSize
 	return this, nil
@@ -130,7 +126,6 @@ func NewRangeEncoderWithCtx(bs kanzi.OutputBitStream, ctx *map[string]any, args 
 	this.bitstream = bs
 	this.alphabet = [256]int{}
 	this.freqs = [256]int{}
-	this.cumFreqs = [257]uint64{}
 	this.logRange = logRange
 	this.chunkSize = chkSize
 	return this, nil
@@ -152,7 +147,7 @@ func (this *RangeEncoder) updateFrequencies(frequencies []int, size int, lr uint
 
 		// Create histogram of frequencies scaled to 'range'
 		for i := range frequencies {
-			this.cumFreqs[i+1] = this.cumFreqs[i] + uint64(frequencies[i])
+			this.cumFreqs[i+1] = this.cumFreqs[i] + uint16(frequencies[i])
 		}
 	}
 
@@ -178,11 +173,7 @@ func (this *RangeEncoder) encodeHeader(alphabet []int, frequencies []int, lr uin
 		chkSize = 6
 	}
 
-	llr := uint(3)
-
-	for 1<<llr <= lr {
-		llr++
-	}
+	llr := uint(internal.Log2NoCheck(uint32(lr)) + 1)
 
 	// Encode all frequencies (but the first one) by chunks
 	for i := 1; i < alphabetSize; i += chkSize {
@@ -234,8 +225,6 @@ func (this *RangeEncoder) Write(block []byte) (int, error) {
 	end := len(block)
 
 	for startChunk < end {
-		this.rng = _TOP_RANGE
-		this.low = 0
 		lr := this.logRange
 		endChunk := min(startChunk+sizeChunk, end)
 
@@ -244,7 +233,6 @@ func (this *RangeEncoder) Write(block []byte) (int, error) {
 			lr--
 		}
 
-		this.shift = lr
 		buf := block[startChunk:endChunk]
 
 		alphabetSize, err := this.rebuildStatistics(buf, lr)
@@ -259,12 +247,7 @@ func (this *RangeEncoder) Write(block []byte) (int, error) {
 			continue
 		}
 
-		for i := range buf {
-			this.encodeByte(buf[i])
-		}
-
-		// Flush 'low'
-		this.bitstream.WriteBits(this.low, 60)
+		this.encodeChunk(buf, lr)
 		startChunk = endChunk
 	}
 
@@ -278,30 +261,32 @@ func (this *RangeEncoder) rebuildStatistics(block []byte, lr uint) (int, error) 
 	return this.updateFrequencies(this.freqs[:], len(block), lr)
 }
 
-func (this *RangeEncoder) encodeByte(b byte) {
-	// Compute next low and range
-	symbol := int(b)
-	cumFreq := this.cumFreqs[symbol]
-	this.rng >>= this.shift
-	this.low += (cumFreq * this.rng)
-	this.rng *= (this.cumFreqs[symbol+1] - cumFreq)
+func (this *RangeEncoder) encodeChunk(block []byte, shift uint) {
+	low, rng := uint64(0), _TOP_RANGE
+	bs := this.bitstream
 
-	// If the left-most digits are the same throughout the range, write bits to bitstream
-	for {
-		if (this.low^(this.low+this.rng))&_RANGE_MASK != 0 {
-			if this.rng > _BOTTOM_RANGE {
-				break
+	for _, symbol := range block {
+		rng >>= shift
+		low += uint64(this.cumFreqs[symbol]) * rng
+		rng *= uint64(this.freqs[symbol])
+
+		// Flush the shared leading bits and normalize the remaining range.
+		for {
+			if (low^(low+rng))&_RANGE_MASK != 0 {
+				if rng > _BOTTOM_RANGE {
+					break
+				}
+
+				rng = -low & _BOTTOM_RANGE
 			}
 
-			// Normalize
-			this.rng = -this.low & _BOTTOM_RANGE
+			bs.WriteBits(low>>32, 28)
+			rng <<= 28
+			low <<= 28
 		}
-
-		this.bitstream.WriteBits(this.low>>32, 28)
-		this.rng <<= 28
-		this.low <<= 28
 	}
 
+	bs.WriteBits(low, 60)
 }
 
 // BitStream returns the underlying bitstream
@@ -315,13 +300,9 @@ func (this *RangeEncoder) Dispose() {
 
 // RangeDecoder Order 0 Range Entropy Decoder
 type RangeDecoder struct {
-	code      uint64
-	low       uint64
-	rng       uint64
 	alphabet  [256]int
 	freqs     [256]int
-	cumFreqs  [257]uint64
-	f2s       []uint16 // mapping frequency -> symbol
+	f2s       []uint64 // packed symbol, frequency and cumulative frequency
 	bitstream kanzi.InputBitStream
 	chunkSize uint
 	shift     uint
@@ -358,8 +339,6 @@ func NewRangeDecoder(bs kanzi.InputBitStream, args ...uint) (*RangeDecoder, erro
 	this.bitstream = bs
 	this.alphabet = [256]int{}
 	this.freqs = [256]int{}
-	this.cumFreqs = [257]uint64{}
-	this.f2s = make([]uint16, 0)
 	this.chunkSize = chkSize
 	return this, nil
 }
@@ -394,8 +373,6 @@ func NewRangeDecoderWithCtx(bs kanzi.InputBitStream, ctx *map[string]any, args .
 	this.bitstream = bs
 	this.alphabet = [256]int{}
 	this.freqs = [256]int{}
-	this.cumFreqs = [257]uint64{}
-	this.f2s = make([]uint16, 0)
 	this.chunkSize = chkSize
 	return this, nil
 }
@@ -405,10 +382,6 @@ func (this *RangeDecoder) decodeHeader(frequencies []int) (int, error) {
 
 	if err != nil || alphabetSize == 0 {
 		return alphabetSize, err
-	}
-
-	if alphabetSize != 256 {
-		clear(frequencies)
 	}
 
 	// Decode frequencies
@@ -422,11 +395,7 @@ func (this *RangeDecoder) decodeHeader(frequencies []int) (int, error) {
 		chkSize = 6
 	}
 
-	llr := uint(3)
-
-	for 1<<llr <= logRange {
-		llr++
-	}
+	llr := uint(internal.Log2NoCheck(uint32(logRange)) + 1)
 
 	// Decode all frequencies (but the first one)
 	for i := 1; i < alphabetSize; i += chkSize {
@@ -458,26 +427,30 @@ func (this *RangeDecoder) decodeHeader(frequencies []int) (int, error) {
 	}
 
 	// Infer first frequency
-	if scale <= sum {
-		err := fmt.Errorf("Invalid bitstream: incorrect frequency %v for symbol '%v' in range decoder", frequencies[this.alphabet[0]], this.alphabet[0])
-		return alphabetSize, err
+	if sum >= scale {
+		return alphabetSize, fmt.Errorf("Invalid bitstream: incorrect frequency sum %d in range decoder", sum)
 	}
 
 	frequencies[this.alphabet[0]] = scale - sum
-	this.cumFreqs[0] = 0
 
 	if len(this.f2s) < scale {
-		this.f2s = make([]uint16, scale)
+		this.f2s = make([]uint64, scale)
 	}
 
-	// Create reverse mapping
-	for i := range frequencies {
-		this.cumFreqs[i+1] = this.cumFreqs[i] + uint64(frequencies[i])
-		base := int(this.cumFreqs[i])
+	// Only symbols in the current alphabet have fresh frequencies.
+	cumFreq := 0
 
-		for j := frequencies[i] - 1; j >= 0; j-- {
-			this.f2s[base+j] = uint16(i)
+	for _, symbol := range this.alphabet[:alphabetSize] {
+		freq := frequencies[symbol]
+		entry := (uint64(symbol) << 32) | (uint64(freq) << 16) | uint64(cumFreq)
+
+		entries := this.f2s[cumFreq : cumFreq+freq]
+
+		for i := range entries {
+			entries[i] = entry
 		}
+
+		cumFreq += freq
 	}
 
 	return alphabetSize, nil
@@ -513,13 +486,8 @@ func (this *RangeDecoder) Read(block []byte) (int, error) {
 			continue
 		}
 
-		this.rng = _TOP_RANGE
-		this.low = 0
-		this.code = this.bitstream.ReadBits(60)
-		buf := block[startChunk:endChunk]
-
-		for i := range buf {
-			buf[i] = this.decodeByte()
+		if err := this.decodeChunk(block[startChunk:endChunk]); err != nil {
+			return startChunk, err
 		}
 
 		startChunk = endChunk
@@ -528,32 +496,47 @@ func (this *RangeDecoder) Read(block []byte) (int, error) {
 	return len(block), nil
 }
 
-func (this *RangeDecoder) decodeByte() byte {
-	// Compute next low and range
-	this.rng >>= this.shift
-	count := int((this.code - this.low) / this.rng)
-	symbol := this.f2s[count]
-	cumFreq := this.cumFreqs[symbol]
-	this.low += (cumFreq * this.rng)
-	this.rng *= (this.cumFreqs[symbol+1] - cumFreq)
+func (this *RangeDecoder) decodeChunk(block []byte) error {
+	low, rng := uint64(0), _TOP_RANGE
+	bs := this.bitstream
+	code := bs.ReadBits(60)
+	shift := this.shift
+	table := this.f2s[:1<<shift]
 
-	// If the left-most digits are the same throughout the range, read bits from bitstream
-	for {
-		if (this.low^(this.low+this.rng))&_RANGE_MASK != 0 {
-			if this.rng > _BOTTOM_RANGE {
-				break
-			}
+	for i := range block {
+		rng >>= shift
 
-			// Normalize
-			this.rng = -this.low & _BOTTOM_RANGE
+		if rng == 0 {
+			return errors.New("Invalid bitstream: incorrect range in range decoder")
 		}
 
-		this.code = (this.code << 28) | this.bitstream.ReadBits(28)
-		this.rng <<= 28
-		this.low <<= 28
+		cum := (code - low) / rng
+
+		if cum >= uint64(len(table)) {
+			return errors.New("Invalid bitstream: incorrect cumulative frequency in range decoder")
+		}
+
+		entry := table[cum]
+		low += uint64(uint16(entry)) * rng
+		rng *= uint64(uint16(entry >> 16))
+		block[i] = byte(entry >> 32)
+
+		for {
+			if (low^(low+rng))&_RANGE_MASK != 0 {
+				if rng > _BOTTOM_RANGE {
+					break
+				}
+
+				rng = -low & _BOTTOM_RANGE
+			}
+
+			code = (code << 28) | bs.ReadBits(28)
+			rng <<= 28
+			low <<= 28
+		}
 	}
 
-	return byte(symbol)
+	return nil
 }
 
 // BitStream returns the underlying bitstream
