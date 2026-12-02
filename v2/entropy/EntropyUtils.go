@@ -200,12 +200,10 @@ func NormalizeFrequencies(freqs []int, alphabet []int, totalFreq, scale int) (in
 
 	delta := sumScaledFreq - scale
 	errThr := freqs[idxMax] >> 4
-	var inc, absDelta int
+	inc, absDelta := -1, delta
 
 	if delta < 0 {
-		absDelta = -delta
-	} else {
-		absDelta = delta
+		inc, absDelta = 1, -delta
 	}
 
 	if absDelta <= errThr {
@@ -214,33 +212,27 @@ func NormalizeFrequencies(freqs []int, alphabet []int, totalFreq, scale int) (in
 		return alphabetSize, nil
 	}
 
-	if delta < 0 {
-		delta += errThr
-		freqs[idxMax] += errThr
-		inc = 1
-		delta = -delta
-	} else {
-		delta -= errThr
-		freqs[idxMax] -= errThr
-		inc = -1
+	freqs[idxMax] += inc * errThr
+	delta = absDelta - errThr
+
+	// Spread rounding error across the largest frequencies first.
+	floorFreq := 0
+
+	if inc < 0 {
+		floorFreq = 1
 	}
 
-	// Slow path: spread error across frequencies
-	round := 1
+	minFreq := max(freqs[idxMax]>>1, 2)
 
-	// Create queue of present symbols
-	for round < 6 && delta > 0 {
+	for delta > 0 {
 		adjustments := 0
-		round++
 
-		for _, idx := range alphabet[0:alphabetSize] {
-			// Skip small frequencies to avoid big distortion
-			// Do not zero out frequencies
-			if freqs[idx] <= 2 {
+		for _, idx := range alphabet[:alphabetSize] {
+			// Never decrement a present symbol below 1.
+			if freqs[idx] <= minFreq {
 				continue
 			}
 
-			// Adjust frequency
 			freqs[idx] += inc
 			adjustments++
 			delta--
@@ -250,12 +242,13 @@ func NormalizeFrequencies(freqs []int, alphabet []int, totalFreq, scale int) (in
 			}
 		}
 
-		if adjustments == 0 {
+		if minFreq > floorFreq {
+			minFreq = max(minFreq>>1, floorFreq)
+		} else if adjustments == 0 {
 			break
 		}
 	}
 
-	freqs[idxMax] = max(freqs[idxMax]-delta, 1)
 	return alphabetSize, nil
 }
 
