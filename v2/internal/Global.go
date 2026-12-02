@@ -218,39 +218,84 @@ func ComputeFirstOrderEntropy1024(blockLen int, histo []int) int {
 // If withTotal is true, the last spot in each frequencies order 0 array is for the total
 // (each order 0 frequency slice must be of length 257 in this case).
 func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
+	length := len(block)
+
+	if length == 0 {
+		if isOrder0 == true && withTotal == true {
+			freqs[256] = 0
+		}
+
+		return
+	}
+
 	if isOrder0 == true {
 		if withTotal == true {
-			freqs[256] = len(block)
+			freqs[256] = length
 		}
 
-		end16 := len(block) & -16
+		if length < 512 {
+			for i := 0; i < length; i++ {
+				freqs[block[i]]++
+			}
 
-		for i := 0; i < end16; {
-			d := block[i : i+16]
-			freqs[d[0]]++
-			freqs[d[1]]++
-			freqs[d[2]]++
-			freqs[d[3]]++
-			freqs[d[4]]++
-			freqs[d[5]]++
-			freqs[d[6]]++
-			freqs[d[7]]++
-			freqs[d[8]]++
-			freqs[d[9]]++
-			freqs[d[10]]++
-			freqs[d[11]]++
-			freqs[d[12]]++
-			freqs[d[13]]++
-			freqs[d[14]]++
-			freqs[d[15]]++
-			i += 16
+			return
 		}
 
-		for i := end16; i < len(block); i++ {
-			freqs[block[i]]++
+		// 16 independent uint16 lanes per symbol (8 KiB) avoid store-to-load
+		// forwarding stalls on repeated bytes; 512 KiB stripes keep counts <= 32767.
+		const stripe = 524272
+		var f [256][16]uint16
+		p := 0
+		_ = freqs[255]
+
+		for p+16 <= length {
+			if p > 0 {
+				f = [256][16]uint16{}
+			}
+
+			rem := length - p
+			cur := stripe
+
+			if rem < stripe {
+				cur = rem & -16
+			}
+
+			end16 := p + cur
+
+			for p < end16 {
+				d := block[p : p+16]
+				f[d[0]][0]++
+				f[d[1]][1]++
+				f[d[2]][2]++
+				f[d[3]][3]++
+				f[d[4]][4]++
+				f[d[5]][5]++
+				f[d[6]][6]++
+				f[d[7]][7]++
+				f[d[8]][8]++
+				f[d[9]][9]++
+				f[d[10]][10]++
+				f[d[11]][11]++
+				f[d[12]][12]++
+				f[d[13]][13]++
+				f[d[14]][14]++
+				f[d[15]][15]++
+				p += 16
+			}
+
+			for i := 0; i < 256; i++ {
+				row := &f[i]
+				freqs[i] += int(row[0]) + int(row[1]) + int(row[2]) + int(row[3]) +
+					int(row[4]) + int(row[5]) + int(row[6]) + int(row[7]) +
+					int(row[8]) + int(row[9]) + int(row[10]) + int(row[11]) +
+					int(row[12]) + int(row[13]) + int(row[14]) + int(row[15])
+			}
+		}
+
+		for ; p < length; p++ {
+			freqs[block[p]]++
 		}
 	} else { // Order 1
-		length := len(block)
 		quarter := length >> 2
 		n0 := 0 * quarter
 		n1 := 1 * quarter
@@ -258,15 +303,52 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 		n3 := 3 * quarter
 
 		if withTotal == true {
-			if length < 32 {
-				prv := uint(0)
+			if length < 4096 {
+				if length < 32 {
+					prv := uint(0)
 
-				for i := 0; i < length; i++ {
-					freqs[prv+uint(block[i])]++
-					freqs[prv+256]++
-					prv = 257 * uint(block[i])
+					for i := 0; i < length; i++ {
+						freqs[prv+uint(block[i])]++
+						freqs[prv+256]++
+						prv = 257 * uint(block[i])
+					}
+				} else {
+					prv0 := uint(0)
+					prv1 := 257 * uint(block[n1-1])
+					prv2 := 257 * uint(block[n2-1])
+					prv3 := 257 * uint(block[n3-1])
+
+					for n0 < quarter {
+						cur0 := uint(block[n0])
+						cur1 := uint(block[n1])
+						cur2 := uint(block[n2])
+						cur3 := uint(block[n3])
+						freqs[prv0+cur0]++
+						freqs[prv0+256]++
+						freqs[prv1+cur1]++
+						freqs[prv1+256]++
+						freqs[prv2+cur2]++
+						freqs[prv2+256]++
+						freqs[prv3+cur3]++
+						freqs[prv3+256]++
+						prv0 = 257 * cur0
+						prv1 = 257 * cur1
+						prv2 = 257 * cur2
+						prv3 = 257 * cur3
+						n0++
+						n1++
+						n2++
+						n3++
+					}
+
+					for ; n3 < length; n3++ {
+						freqs[prv3+uint(block[n3])]++
+						freqs[prv3+256]++
+						prv3 = 257 * uint(block[n3])
+					}
 				}
 			} else {
+				// Defer row totals to a sequential pass to halve L2 RMWs in the hot loop
 				prv0 := uint(0)
 				prv1 := 257 * uint(block[n1-1])
 				prv2 := 257 * uint(block[n2-1])
@@ -278,13 +360,9 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 					cur2 := uint(block[n2])
 					cur3 := uint(block[n3])
 					freqs[prv0+cur0]++
-					freqs[prv0+256]++
 					freqs[prv1+cur1]++
-					freqs[prv1+256]++
 					freqs[prv2+cur2]++
-					freqs[prv2+256]++
 					freqs[prv3+cur3]++
-					freqs[prv3+256]++
 					prv0 = 257 * cur0
 					prv1 = 257 * cur1
 					prv2 = 257 * cur2
@@ -297,8 +375,18 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 
 				for ; n3 < length; n3++ {
 					freqs[prv3+uint(block[n3])]++
-					freqs[prv3+256]++
 					prv3 = 257 * uint(block[n3])
+				}
+
+				for k := 0; k < 256; k++ {
+					row := freqs[k*257 : k*257+256]
+					sum := 0
+
+					for i := 0; i < 256; i++ {
+						sum += row[i]
+					}
+
+					freqs[k*257+256] = sum
 				}
 			}
 		} else { // order 1, no total
