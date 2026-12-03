@@ -253,7 +253,6 @@ type Writer struct {
 	finalized     int32
 	blockID       int32
 	jobs          int
-	nbInputBlocks int
 	available     int
 	listeners     []kanzi.Listener
 	ctx           map[string]any
@@ -402,18 +401,9 @@ func createWriterWithCtx(obs kanzi.OutputBitStream, ctx map[string]any) (*Writer
 
 	this.blockSize = int(bSize)
 	this.available = 0
-	nbBlocks := 0
-
-	// If input size has been provided, calculate the number of blocks
-	if _, hasKey := ctx["fileSize"]; hasKey {
-		if this.inputSize, err = getCtxInt64(ctx, "fileSize", false, 0, kanzi.ERR_INVALID_PARAM); err != nil {
-			return nil, err
-		}
-
-		nbBlocks = int((this.inputSize + int64(bSize-1)) / int64(bSize))
+	if this.inputSize, err = getCtxInt64(ctx, "fileSize", false, 0, kanzi.ERR_INVALID_PARAM); err != nil {
+		return nil, err
 	}
-
-	this.nbInputBlocks = min(nbBlocks, _MAX_CONCURRENCY-1)
 
 	checksum, err := getCtxUint(ctx, "checksum", false, 0, kanzi.ERR_INVALID_PARAM)
 
@@ -725,29 +715,10 @@ func (this *Writer) processBlock() error {
 		return nil
 	}
 
-	off := 0
-
-	// Protect against future concurrent modification of the list of block listeners
-	listeners := make([]kanzi.Listener, len(this.listeners))
-	copy(listeners, this.listeners)
-
-	nbTasks := this.jobs
-	var jobsPerTask []uint
-
-	// Assign optimal number of tasks and jobs per task (if the number of blocks is known)
-	if nbTasks > 1 {
-		// Limit the number of jobs if there are fewer blocks that this.jobs
-		// It allows more jobs per task and reduces memory usage.
-		if this.nbInputBlocks > 0 {
-			nbTasks = min(nbTasks, this.nbInputBlocks)
-		}
-
-		jobsPerTask, _ = internal.ComputeJobsPerTask(make([]uint, nbTasks), uint(this.jobs), uint(nbTasks))
-	} else {
-		jobsPerTask = []uint{uint(this.jobs)}
-	}
-
-	tasks := 0
+	// Each queued block occupies the corresponding input buffer.
+	nbTasks := 1 + (this.available-1)/this.blockSize
+	jobsPerTask, _ := internal.ComputeJobsPerTask(make([]uint, nbTasks), uint(this.jobs), uint(nbTasks))
+	listeners := append([]kanzi.Listener(nil), this.listeners...)
 	wg := sync.WaitGroup{}
 	results := make([]encodingTaskResult, nbTasks)
 	firstID := this.blockID
@@ -773,8 +744,6 @@ func (this *Writer) processBlock() error {
 
 		copyCtx["jobs"] = jobsPerTask[taskID]
 		wg.Add(1)
-		tasks++
-		off += dataLength
 		this.available -= dataLength
 
 		task := encodingTask{
@@ -1228,6 +1197,8 @@ type Reader struct {
 	entropyType     uint32
 	transformType   uint64
 	outputSize      int64
+	bsVersion       uint
+	readErr         error
 	ibs             kanzi.InputBitStream
 	streamCloser    io.Closer
 	initialized     int32
@@ -1257,6 +1228,7 @@ type decodingTask struct {
 	wg                 *sync.WaitGroup
 	listeners          []kanzi.Listener
 	ibs                kanzi.InputBitStream
+	bsVersion          uint
 	ctx                map[string]any
 }
 
@@ -1406,8 +1378,10 @@ func (this *Reader) validateHeaderless() error {
 			errMsg := fmt.Sprintf("Invalid bitstream version, cannot read this version of the stream: %d", bsVersion)
 			return &IOError{msg: errMsg, code: kanzi.ERR_INVALID_PARAM}
 		}
+		this.bsVersion = bsVersion
 	} else {
-		this.ctx["bsVersion"] = _BITSTREAM_FORMAT_VERSION
+		this.bsVersion = _BITSTREAM_FORMAT_VERSION
+		this.ctx["bsVersion"] = this.bsVersion
 	}
 
 	if e, hasKey := this.ctx["entropy"]; hasKey {
@@ -1568,6 +1542,7 @@ func (this *Reader) readHeader() (err error) {
 		return &IOError{msg: errMsg, code: kanzi.ERR_STREAM_VERSION}
 	}
 
+	this.bsVersion = bsVersion
 	this.ctx["bsVersion"] = bsVersion
 	ckSize := uint64(0)
 
@@ -1781,6 +1756,10 @@ func (this *Reader) Read(block []byte) (int, error) {
 		return 0, &IOError{msg: "Stream closed", code: kanzi.ERR_READ_FILE}
 	}
 
+	if this.readErr != nil {
+		return 0, this.readErr
+	}
+
 	if err := this.readHeader(); err != nil {
 		return 0, err
 	}
@@ -1816,6 +1795,7 @@ func (this *Reader) Read(block []byte) (int, error) {
 			var err error
 
 			if this.available, err = this.processBlock(); err != nil {
+				this.readErr = err
 				return len(block) - remaining, err
 			}
 
@@ -1922,6 +1902,7 @@ func (this *Reader) processBlock() (int64, error) {
 				wg:                 &wg,
 				listeners:          listeners,
 				ibs:                this.ibs,
+				bsVersion:          this.bsVersion,
 				ctx:                copyCtx}
 
 			// Invoke the tasks concurrently
@@ -1935,6 +1916,10 @@ func (this *Reader) processBlock() (int64, error) {
 		n, skipped := 0, 0
 
 		for _, r := range results {
+			if r.err != nil {
+				return 0, r.err
+			}
+
 			if r.skipped == true {
 				skipped++
 				continue
@@ -1942,20 +1927,15 @@ func (this *Reader) processBlock() (int64, error) {
 
 			if r.decoded > this.blockSize {
 				errMsg := fmt.Sprintf("Block %d incorrectly decompressed", r.blockID)
-				return decoded, &IOError{msg: errMsg, code: kanzi.ERR_PROCESS_BLOCK}
-			}
-
-			decoded += int64(r.decoded)
-
-			if r.err != nil {
-				return decoded, r.err
+				return 0, &IOError{msg: errMsg, code: kanzi.ERR_PROCESS_BLOCK}
 			}
 
 			if this.isFullBlockExpected(r) && r.decoded != this.blockSize {
 				errMsg := fmt.Sprintf("Block %d incorrectly decompressed", r.blockID)
-				return decoded, &IOError{msg: errMsg, code: kanzi.ERR_PROCESS_BLOCK}
+				return 0, &IOError{msg: errMsg, code: kanzi.ERR_PROCESS_BLOCK}
 			}
 
+			decoded += int64(r.decoded)
 			copy(this.buffers[n].Buf, r.data[0:r.decoded])
 			n++
 			hashType := kanzi.EVT_HASH_NONE
@@ -2108,7 +2088,7 @@ func (this *decodingTask) decode(res *decodingTaskResult) {
 	decoded := 0
 	checksum1 := uint64(0)
 	skipped := false
-	bsVersion := this.ctx["bsVersion"].(uint)
+	bsVersion := this.bsVersion
 
 	defer func() {
 		res.data = this.iBuffer.Buf
