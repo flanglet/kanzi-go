@@ -25,12 +25,13 @@ import (
 )
 
 const (
-	_HUF_MIN_CHUNK_SIZE     = 1024
-	_HUF_MAX_CHUNK_SIZE     = 1 << 14
-	_HUF_ORDER1_CHUNK_SHIFT = 5
-	_HUF_ORDER1_CONTEXTS    = 256
-	_HUF_MAX_SYMBOL_SIZE_V4 = 12
-	_HUF_DECODING_MASK_V4   = (1 << _HUF_MAX_SYMBOL_SIZE_V4) - 1
+	_HUF_MIN_CHUNK_SIZE       = 1024
+	_HUF_MAX_CHUNK_SIZE       = 1 << 14
+	_HUF_ORDER1_CHUNK_SHIFT   = 5
+	_HUF_ORDER1_CONTEXTS      = 256
+	_HUF_FRAGMENT_GUARD_BYTES = 8
+	_HUF_MAX_SYMBOL_SIZE_V4   = 12
+	_HUF_DECODING_MASK_V4     = (1 << _HUF_MAX_SYMBOL_SIZE_V4) - 1
 )
 
 // Return the number of codes generated
@@ -1046,10 +1047,6 @@ func (this *HuffmanDecoder) decodeV5(block []byte) (int, error) {
 }
 
 func (this *HuffmanDecoder) decodeV6(block []byte) (int, error) {
-	if len(this.buffer) < 2*this.chunkSize {
-		this.buffer = make([]byte, 2*this.chunkSize)
-	}
-
 	end := len(block)
 	startChunk := 0
 
@@ -1165,59 +1162,175 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 			}
 		}
 
-		stride := ((fragSize*_HUF_MAX_SYMBOL_SIZE_V4 + 7) >> 3) + 8
-		minBufSize := 4 * stride
+		stride := ((fragSize*_HUF_MAX_SYMBOL_SIZE_V4 + 7) >> 3) + _HUF_FRAGMENT_GUARD_BYTES
 
-		if len(this.buffer) < minBufSize {
-			this.buffer = make([]byte, minBufSize)
+		if len(this.buffer) < 4*stride {
+			this.buffer = make([]byte, 4*stride)
 		}
 
-		var states [4]uint64
-		var bits [4]uint8
-		var prevs [4]int
-		positions := [4]int{0, stride, 2 * stride, 3 * stride}
-
-		for j, pos := range positions {
-			payloadBytes := int((nbBits[j] + 7) >> 3)
-			this.bitstream.ReadArray(this.buffer[pos:pos+payloadBytes], uint(nbBits[j]))
-			clear(this.buffer[pos+payloadBytes : pos+payloadBytes+8])
+		for j, bits := range nbBits {
+			this.readFragment(j*stride, bits)
 		}
 
-		invalid := false
+		buf0 := this.buffer[0:stride]
+		dst0 := dst[0:fragSize]
+		buf1 := this.buffer[stride : 2*stride]
+		dst1 := dst[fragSize : 2*fragSize]
+		buf2 := this.buffer[2*stride : 3*stride]
+		dst2 := dst[2*fragSize : 3*fragSize]
+		buf3 := this.buffer[3*stride : 4*stride]
+		dst3 := dst[3*fragSize : 4*fragSize]
+		table := this.tablesOrder1
+		bitPos0, bitPos1, bitPos2, bitPos3 := 0, 0, 0, 0
+		prev0, prev1, prev2, prev3 := 0, 0, 0, 0
+		invalid := 0
+		n := 0
 
-		// Refill each fragment once per group of up to four symbols.
-		for i := 0; i < fragSize; i += 4 {
-			for j := 0; j < 4; j++ {
-				bits[j] = this.readState(&states[j], &positions[j], &bits[j])
-			}
+		// Load an MSB-aligned window per fragment. At least 57 bits fit in each window.
+		for n <= fragSize-4 {
+			state0 := binary.BigEndian.Uint64(buf0[bitPos0>>3:]) << (bitPos0 & 7)
+			state1 := binary.BigEndian.Uint64(buf1[bitPos1>>3:]) << (bitPos1 & 7)
+			state2 := binary.BigEndian.Uint64(buf2[bitPos2>>3:]) << (bitPos2 & 7)
+			state3 := binary.BigEndian.Uint64(buf3[bitPos3>>3:]) << (bitPos3 & 7)
 
-			for k := i; k < min(i+4, fragSize); k++ {
-				for j := 0; j < 4; j++ {
-					prefix := int((states[j] >> bits[j]) & _HUF_DECODING_MASK_V4)
-					val := this.tablesOrder1[(prevs[j]<<_HUF_MAX_SYMBOL_SIZE_V4)|prefix]
-					length := uint8(val)
-					invalid = invalid || length == 0
-					bits[j] -= length
-					prevs[j] = int(val >> 8)
-					dst[j*fragSize+k] = byte(prevs[j])
-				}
-			}
+			v00 := table[(prev0<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v10 := table[(prev1<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v20 := table[(prev2<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v30 := table[(prev3<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			len00 := int(uint8(v00))
+			len10 := int(uint8(v10))
+			len20 := int(uint8(v20))
+			len30 := int(uint8(v30))
+			invalid |= (len00 - 1) | (len10 - 1) | (len20 - 1) | (len30 - 1)
+			state0 <<= len00
+			state1 <<= len10
+			state2 <<= len20
+			state3 <<= len30
+			prev0 = int(v00 >> 8)
+			dst0[n+0] = byte(prev0)
+			prev1 = int(v10 >> 8)
+			dst1[n+0] = byte(prev1)
+			prev2 = int(v20 >> 8)
+			dst2[n+0] = byte(prev2)
+			prev3 = int(v30 >> 8)
+			dst3[n+0] = byte(prev3)
 
-			for j := range &bits {
-				bits[j] += _HUF_MAX_SYMBOL_SIZE_V4
-			}
+			v01 := table[(prev0<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v11 := table[(prev1<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v21 := table[(prev2<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v31 := table[(prev3<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			len01 := int(uint8(v01))
+			len11 := int(uint8(v11))
+			len21 := int(uint8(v21))
+			len31 := int(uint8(v31))
+			invalid |= (len01 - 1) | (len11 - 1) | (len21 - 1) | (len31 - 1)
+			state0 <<= len01
+			state1 <<= len11
+			state2 <<= len21
+			state3 <<= len31
+			prev0 = int(v01 >> 8)
+			dst0[n+1] = byte(prev0)
+			prev1 = int(v11 >> 8)
+			dst1[n+1] = byte(prev1)
+			prev2 = int(v21 >> 8)
+			dst2[n+1] = byte(prev2)
+			prev3 = int(v31 >> 8)
+			dst3[n+1] = byte(prev3)
+
+			v02 := table[(prev0<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v12 := table[(prev1<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v22 := table[(prev2<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v32 := table[(prev3<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			len02 := int(uint8(v02))
+			len12 := int(uint8(v12))
+			len22 := int(uint8(v22))
+			len32 := int(uint8(v32))
+			invalid |= (len02 - 1) | (len12 - 1) | (len22 - 1) | (len32 - 1)
+			state0 <<= len02
+			state1 <<= len12
+			state2 <<= len22
+			state3 <<= len32
+			prev0 = int(v02 >> 8)
+			dst0[n+2] = byte(prev0)
+			prev1 = int(v12 >> 8)
+			dst1[n+2] = byte(prev1)
+			prev2 = int(v22 >> 8)
+			dst2[n+2] = byte(prev2)
+			prev3 = int(v32 >> 8)
+			dst3[n+2] = byte(prev3)
+
+			v03 := table[(prev0<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v13 := table[(prev1<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v23 := table[(prev2<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			v33 := table[(prev3<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+			len03 := int(uint8(v03))
+			len13 := int(uint8(v13))
+			len23 := int(uint8(v23))
+			len33 := int(uint8(v33))
+			invalid |= (len03 - 1) | (len13 - 1) | (len23 - 1) | (len33 - 1)
+			prev0 = int(v03 >> 8)
+			dst0[n+3] = byte(prev0)
+			prev1 = int(v13 >> 8)
+			dst1[n+3] = byte(prev1)
+			prev2 = int(v23 >> 8)
+			dst2[n+3] = byte(prev2)
+			prev3 = int(v33 >> 8)
+			dst3[n+3] = byte(prev3)
+
+			bitPos0 += len00 + len01 + len02 + len03
+			bitPos1 += len10 + len11 + len12 + len13
+			bitPos2 += len20 + len21 + len22 + len23
+			bitPos3 += len30 + len31 + len32 + len33
+			n += 4
 		}
 
-		if invalid {
+		if invalid < 0 {
 			return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
 		}
 
-		for j, pos := range positions {
-			used := ((pos - j*stride) << 3) - int(bits[j])
+		if n < fragSize {
+			state0 := binary.BigEndian.Uint64(buf0[bitPos0>>3:]) << (bitPos0 & 7)
+			state1 := binary.BigEndian.Uint64(buf1[bitPos1>>3:]) << (bitPos1 & 7)
+			state2 := binary.BigEndian.Uint64(buf2[bitPos2>>3:]) << (bitPos2 & 7)
+			state3 := binary.BigEndian.Uint64(buf3[bitPos3>>3:]) << (bitPos3 & 7)
 
-			if used != int(nbBits[j]) {
-				return startChunk, errors.New("Invalid bitstream: incorrect Huffman stream size")
+			for n < fragSize {
+				v0 := table[(prev0<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+				len0 := int(uint8(v0))
+				v1 := table[(prev1<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+				len1 := int(uint8(v1))
+				v2 := table[(prev2<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+				len2 := int(uint8(v2))
+				v3 := table[(prev3<<_HUF_MAX_SYMBOL_SIZE_V4)|int(state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4))]
+				len3 := int(uint8(v3))
+
+				if len0 == 0 || len1 == 0 || len2 == 0 || len3 == 0 {
+					return startChunk, errors.New("Invalid bitstream: invalid Huffman context")
+				}
+
+				state0 <<= len0
+				bitPos0 += len0
+				prev0 = int(v0 >> 8)
+				dst0[n] = byte(prev0)
+				state1 <<= len1
+				bitPos1 += len1
+				prev1 = int(v1 >> 8)
+				dst1[n] = byte(prev1)
+				state2 <<= len2
+				bitPos2 += len2
+				prev2 = int(v2 >> 8)
+				dst2[n] = byte(prev2)
+				state3 <<= len3
+				bitPos3 += len3
+				prev3 = int(v3 >> 8)
+				dst3[n] = byte(prev3)
+				n++
 			}
+		}
+
+		if bitPos0 != int(nbBits[0]) || bitPos1 != int(nbBits[1]) ||
+			bitPos2 != int(nbBits[2]) || bitPos3 != int(nbBits[3]) {
+			return startChunk, errors.New("Invalid bitstream: incorrect Huffman stream size")
 		}
 
 		for i := 4 * fragSize; i < sizeChunk; i++ {
@@ -1237,155 +1350,122 @@ func (this *HuffmanDecoder) decodeChunkV6(block []byte, count int) (int, error) 
 	szBits2 := ReadVarInt(this.bitstream)
 	szBits3 := ReadVarInt(this.bitstream)
 
-	if (int(szBits0) < 0) || (int(szBits1) < 0) || (int(szBits2) < 0) || (int(szBits3) < 0) {
+	szFrag := count / 4
+	minBits := uint32(szFrag)
+	maxBits := uint32(szFrag * _HUF_MAX_SYMBOL_SIZE_V4)
+
+	if szBits0 < minBits || szBits1 < minBits || szBits2 < minBits || szBits3 < minBits ||
+		szBits0 > maxBits || szBits1 > maxBits || szBits2 > maxBits || szBits3 > maxBits {
 		return 0, errors.New("Invalid bitstream: incorrect stream size")
 	}
 
-	stride := len(this.buffer) / 4
-	base0 := 0 * stride
-	base1 := 1 * stride
-	base2 := 2 * stride
-	base3 := 3 * stride
-	idx0 := base0
-	idx1 := base1
-	idx2 := base2
-	idx3 := base3
+	stride := (int(maxBits+7) >> 3) + _HUF_FRAGMENT_GUARD_BYTES
 
-	// Read all compressed data from bitstream
-	this.bitstream.ReadArray(this.buffer[idx0:], uint(szBits0))
-	this.bitstream.ReadArray(this.buffer[idx1:], uint(szBits1))
-	this.bitstream.ReadArray(this.buffer[idx2:], uint(szBits2))
-	this.bitstream.ReadArray(this.buffer[idx3:], uint(szBits3))
-
-	// Ensure deterministic refill words past each stream payload end without
-	// clearing the whole reusable buffer.
-	if sz0 := idx0 + int((szBits0+7)>>3); sz0 < idx0+stride {
-		clear(this.buffer[sz0:min(sz0+8, idx0+stride)])
+	if len(this.buffer) < 4*stride {
+		this.buffer = make([]byte, 4*stride)
 	}
 
-	if sz1 := idx1 + int((szBits1+7)>>3); sz1 < idx1+stride {
-		clear(this.buffer[sz1:min(sz1+8, idx1+stride)])
-	}
+	this.readFragment(0, szBits0)
+	this.readFragment(stride, szBits1)
+	this.readFragment(2*stride, szBits2)
+	this.readFragment(3*stride, szBits3)
 
-	if sz2 := idx2 + int((szBits2+7)>>3); sz2 < idx2+stride {
-		clear(this.buffer[sz2:min(sz2+8, idx2+stride)])
-	}
-
-	if sz3 := idx3 + int((szBits3+7)>>3); sz3 < idx3+stride {
-		clear(this.buffer[sz3:min(sz3+8, idx3+stride)])
-	}
-
-	// Bits read from bitstream
-	state0 := uint64(0)
-	state1 := uint64(0)
-	state2 := uint64(0)
-	state3 := uint64(0)
-
-	// Number of available bits in state
-	bits0 := uint8(0)
-	bits1 := uint8(0)
-	bits2 := uint8(0)
-	bits3 := uint8(0)
-
-	var bs0 uint8
-	var bs1 uint8
-	var bs2 uint8
-	var bs3 uint8
-
-	szFrag := count / 4
-	block0 := block[0*szFrag:]
-	block1 := block[1*szFrag:]
-	block2 := block[2*szFrag:]
-	block3 := block[3*szFrag:]
+	buf0 := this.buffer[0:stride]
+	dst0 := block[0:szFrag]
+	buf1 := this.buffer[stride : 2*stride]
+	dst1 := block[szFrag : 2*szFrag]
+	buf2 := this.buffer[2*stride : 3*stride]
+	dst2 := block[2*szFrag : 3*szFrag]
+	buf3 := this.buffer[3*stride : 4*stride]
+	dst3 := block[3*szFrag : 4*szFrag]
+	table := this.table
+	bitPos0, bitPos1, bitPos2, bitPos3 := 0, 0, 0, 0
 	n := 0
 
-	for n < szFrag-4 {
-		// Fill 64 bits of state from the bitstream for each stream
-		bs0 = this.readState(&state0, &idx0, &bits0)
-		bs1 = this.readState(&state1, &idx1, &bits1)
-		bs2 = this.readState(&state2, &idx2, &bits2)
-		bs3 = this.readState(&state3, &idx3, &bits3)
+	// Load an MSB-aligned window per fragment. At least 57 bits fit in each window.
+	for n <= szFrag-4 {
+		state0 := binary.BigEndian.Uint64(buf0[bitPos0>>3:]) << (bitPos0 & 7)
+		state1 := binary.BigEndian.Uint64(buf1[bitPos1>>3:]) << (bitPos1 & 7)
+		state2 := binary.BigEndian.Uint64(buf2[bitPos2>>3:]) << (bitPos2 & 7)
+		state3 := binary.BigEndian.Uint64(buf3[bitPos3>>3:]) << (bitPos3 & 7)
 
-		// Decompress 4 symbols per stream
-		val00 := this.table[(state0>>bs0)&_HUF_DECODING_MASK_V4]
-		bs0 -= uint8(val00)
-		val10 := this.table[(state1>>bs1)&_HUF_DECODING_MASK_V4]
-		bs1 -= uint8(val10)
-		val20 := this.table[(state2>>bs2)&_HUF_DECODING_MASK_V4]
-		bs2 -= uint8(val20)
-		val30 := this.table[(state3>>bs3)&_HUF_DECODING_MASK_V4]
-		bs3 -= uint8(val30)
-		val01 := this.table[(state0>>bs0)&_HUF_DECODING_MASK_V4]
-		bs0 -= uint8(val01)
-		val11 := this.table[(state1>>bs1)&_HUF_DECODING_MASK_V4]
-		bs1 -= uint8(val11)
-		val21 := this.table[(state2>>bs2)&_HUF_DECODING_MASK_V4]
-		bs2 -= uint8(val21)
-		val31 := this.table[(state3>>bs3)&_HUF_DECODING_MASK_V4]
-		bs3 -= uint8(val31)
-		val02 := this.table[(state0>>bs0)&_HUF_DECODING_MASK_V4]
-		bs0 -= uint8(val02)
-		val12 := this.table[(state1>>bs1)&_HUF_DECODING_MASK_V4]
-		bs1 -= uint8(val12)
-		val22 := this.table[(state2>>bs2)&_HUF_DECODING_MASK_V4]
-		bs2 -= uint8(val22)
-		val32 := this.table[(state3>>bs3)&_HUF_DECODING_MASK_V4]
-		bs3 -= uint8(val32)
-		val03 := this.table[(state0>>bs0)&_HUF_DECODING_MASK_V4]
-		bs0 -= uint8(val03)
-		val13 := this.table[(state1>>bs1)&_HUF_DECODING_MASK_V4]
-		bs1 -= uint8(val13)
-		val23 := this.table[(state2>>bs2)&_HUF_DECODING_MASK_V4]
-		bs2 -= uint8(val23)
-		val33 := this.table[(state3>>bs3)&_HUF_DECODING_MASK_V4]
-		bs3 -= uint8(val33)
+		v00 := table[state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v10 := table[state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v20 := table[state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v30 := table[state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		state0 <<= uint8(v00)
+		state1 <<= uint8(v10)
+		state2 <<= uint8(v20)
+		state3 <<= uint8(v30)
 
-		bits0 = bs0 + _HUF_MAX_SYMBOL_SIZE_V4
-		bits1 = bs1 + _HUF_MAX_SYMBOL_SIZE_V4
-		bits2 = bs2 + _HUF_MAX_SYMBOL_SIZE_V4
-		bits3 = bs3 + _HUF_MAX_SYMBOL_SIZE_V4
+		v01 := table[state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v11 := table[state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v21 := table[state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v31 := table[state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		state0 <<= uint8(v01)
+		state1 <<= uint8(v11)
+		state2 <<= uint8(v21)
+		state3 <<= uint8(v31)
 
-		block0[n+0] = byte(val00 >> 8)
-		block1[n+0] = byte(val10 >> 8)
-		block2[n+0] = byte(val20 >> 8)
-		block3[n+0] = byte(val30 >> 8)
-		block0[n+1] = byte(val01 >> 8)
-		block1[n+1] = byte(val11 >> 8)
-		block2[n+1] = byte(val21 >> 8)
-		block3[n+1] = byte(val31 >> 8)
-		block0[n+2] = byte(val02 >> 8)
-		block1[n+2] = byte(val12 >> 8)
-		block2[n+2] = byte(val22 >> 8)
-		block3[n+2] = byte(val32 >> 8)
-		block0[n+3] = byte(val03 >> 8)
-		block1[n+3] = byte(val13 >> 8)
-		block2[n+3] = byte(val23 >> 8)
-		block3[n+3] = byte(val33 >> 8)
+		v02 := table[state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v12 := table[state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v22 := table[state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v32 := table[state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		state0 <<= uint8(v02)
+		state1 <<= uint8(v12)
+		state2 <<= uint8(v22)
+		state3 <<= uint8(v32)
+
+		v03 := table[state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v13 := table[state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v23 := table[state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+		v33 := table[state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+
+		binary.LittleEndian.PutUint32(dst0[n:n+4], uint32(v00>>8)|
+			(uint32(v01>>8)<<8)|(uint32(v02>>8)<<16)|(uint32(v03>>8)<<24))
+		bitPos0 += int(uint8(v00 + v01 + v02 + v03))
+		binary.LittleEndian.PutUint32(dst1[n:n+4], uint32(v10>>8)|
+			(uint32(v11>>8)<<8)|(uint32(v12>>8)<<16)|(uint32(v13>>8)<<24))
+		bitPos1 += int(uint8(v10 + v11 + v12 + v13))
+		binary.LittleEndian.PutUint32(dst2[n:n+4], uint32(v20>>8)|
+			(uint32(v21>>8)<<8)|(uint32(v22>>8)<<16)|(uint32(v23>>8)<<24))
+		bitPos2 += int(uint8(v20 + v21 + v22 + v23))
+		binary.LittleEndian.PutUint32(dst3[n:n+4], uint32(v30>>8)|
+			(uint32(v31>>8)<<8)|(uint32(v32>>8)<<16)|(uint32(v33>>8)<<24))
+		bitPos3 += int(uint8(v30 + v31 + v32 + v33))
 		n += 4
 	}
 
-	// Fill 64 bits of state from the bitstream for each stream
-	bs0 = this.readState(&state0, &idx0, &bits0)
-	bs1 = this.readState(&state1, &idx1, &bits1)
-	bs2 = this.readState(&state2, &idx2, &bits2)
-	bs3 = this.readState(&state3, &idx3, &bits3)
+	if n < szFrag {
+		state0 := binary.BigEndian.Uint64(buf0[bitPos0>>3:]) << (bitPos0 & 7)
+		state1 := binary.BigEndian.Uint64(buf1[bitPos1>>3:]) << (bitPos1 & 7)
+		state2 := binary.BigEndian.Uint64(buf2[bitPos2>>3:]) << (bitPos2 & 7)
+		state3 := binary.BigEndian.Uint64(buf3[bitPos3>>3:]) << (bitPos3 & 7)
 
-	for n < szFrag {
-		// Decompress 1 symbol per stream
-		val0 := this.table[(state0>>bs0)&_HUF_DECODING_MASK_V4]
-		bs0 -= uint8(val0)
-		val1 := this.table[(state1>>bs1)&_HUF_DECODING_MASK_V4]
-		bs1 -= uint8(val1)
-		val2 := this.table[(state2>>bs2)&_HUF_DECODING_MASK_V4]
-		bs2 -= uint8(val2)
-		val3 := this.table[(state3>>bs3)&_HUF_DECODING_MASK_V4]
-		bs3 -= uint8(val3)
+		for n < szFrag {
+			v0 := table[state0>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+			len0 := int(uint8(v0))
+			v1 := table[state1>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+			len1 := int(uint8(v1))
+			v2 := table[state2>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+			len2 := int(uint8(v2))
+			v3 := table[state3>>(64-_HUF_MAX_SYMBOL_SIZE_V4)]
+			len3 := int(uint8(v3))
 
-		block0[n] = byte(val0 >> 8)
-		block1[n] = byte(val1 >> 8)
-		block2[n] = byte(val2 >> 8)
-		block3[n] = byte(val3 >> 8)
-		n++
+			state0 <<= len0
+			bitPos0 += len0
+			dst0[n] = byte(v0 >> 8)
+			state1 <<= len1
+			bitPos1 += len1
+			dst1[n] = byte(v1 >> 8)
+			state2 <<= len2
+			bitPos2 += len2
+			dst2[n] = byte(v2 >> 8)
+			state3 <<= len3
+			bitPos3 += len3
+			dst3[n] = byte(v3 >> 8)
+			n++
+		}
 	}
 
 	// Process any remaining bytes at the end of the whole chunk
@@ -1395,21 +1475,18 @@ func (this *HuffmanDecoder) decodeChunkV6(block []byte, count int) (int, error) 
 		block[i] = byte(this.bitstream.ReadBits(8))
 	}
 
-	if (((idx0-base0)<<3)-int(bs0+_HUF_MAX_SYMBOL_SIZE_V4) != int(szBits0)) ||
-		(((idx1-base1)<<3)-int(bs1+_HUF_MAX_SYMBOL_SIZE_V4) != int(szBits1)) ||
-		(((idx2-base2)<<3)-int(bs2+_HUF_MAX_SYMBOL_SIZE_V4) != int(szBits2)) ||
-		(((idx3-base3)<<3)-int(bs3+_HUF_MAX_SYMBOL_SIZE_V4) != int(szBits3)) {
+	if bitPos0 != int(szBits0) || bitPos1 != int(szBits1) ||
+		bitPos2 != int(szBits2) || bitPos3 != int(szBits3) {
 		return 0, errors.New("Invalid bitstream: incorrect Huffman stream size")
 	}
 
 	return count, nil
 }
 
-func (this *HuffmanDecoder) readState(state *uint64, idx *int, bits *uint8) uint8 {
-	shift := (56 - *bits) & ^uint8(0x07)
-	*state = (*state << shift) | (binary.BigEndian.Uint64(this.buffer[*idx:]) >> (64 - shift))
-	*idx += int(shift >> 3)
-	return *bits + shift - _HUF_MAX_SYMBOL_SIZE_V4
+func (this *HuffmanDecoder) readFragment(base int, bits uint32) {
+	end := base + int((bits+7)>>3)
+	this.bitstream.ReadArray(this.buffer[base:end], uint(bits))
+	clear(this.buffer[end : end+_HUF_FRAGMENT_GUARD_BYTES])
 }
 
 func (this *HuffmanDecoder) decodeChunkV5(block []byte, count int) (int, error) {
