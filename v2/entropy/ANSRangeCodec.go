@@ -37,6 +37,7 @@ const (
 	_ANS_MAX_CHUNK_SIZE        = 1 << 27 // 8*MAX_CHUNK_SIZE must not overflow
 	_DEFAULT_ANS_LOG_RANGE     = uint(12)
 	_ANS_DECODE_CHECK_INTERVAL = 128
+	_ANS_PACKED_MIN_CHUNK_SIZE = 1 << 20
 	_ANS_PAYLOAD_GUARD         = 2*_ANS_DECODE_CHECK_INTERVAL + 2
 )
 
@@ -326,7 +327,7 @@ func (this *ANSRangeEncoder) encodeSymbol(n int, st int, sym encSymbol) (int, in
 	n -= 2 * x
 	st >>= (-x & 16)
 
-	q := uint32((uint64(uint32(st))*uint64(sym.invFreq))>>32) >> sym.invShift
+	q := uint32((uint64(uint32(st)) * uint64(sym.invFreq)) >> sym.invShift)
 	return n, st + int(sym.bias) + int(q)*int(sym.cmplFreq)
 }
 
@@ -336,6 +337,7 @@ func (this *ANSRangeEncoder) encodeChunk(block []byte) {
 	st2 := _ANS_TOP
 	st3 := _ANS_TOP
 	n := len(this.buffer) - 1
+	symbols := this.symbols
 	end4 := len(block) & -4
 
 	for i := len(block) - 1; i >= end4; i-- {
@@ -344,22 +346,9 @@ func (this *ANSRangeEncoder) encodeChunk(block []byte) {
 	}
 
 	if this.order == 0 {
-		symb := this.symbols[0:256]
+		symb := symbols[0:256]
 
-		i := end4 - 1
-
-		for ; i >= 7; i -= 8 {
-			n, st0 = this.encodeSymbol(n, st0, symb[block[i]])
-			n, st1 = this.encodeSymbol(n, st1, symb[block[i-1]])
-			n, st2 = this.encodeSymbol(n, st2, symb[block[i-2]])
-			n, st3 = this.encodeSymbol(n, st3, symb[block[i-3]])
-			n, st0 = this.encodeSymbol(n, st0, symb[block[i-4]])
-			n, st1 = this.encodeSymbol(n, st1, symb[block[i-5]])
-			n, st2 = this.encodeSymbol(n, st2, symb[block[i-6]])
-			n, st3 = this.encodeSymbol(n, st3, symb[block[i-7]])
-		}
-
-		for ; i > 0; i -= 4 {
+		for i := end4 - 1; i > 0; i -= 4 {
 			n, st0 = this.encodeSymbol(n, st0, symb[block[i]])
 			n, st1 = this.encodeSymbol(n, st1, symb[block[i-1]])
 			n, st2 = this.encodeSymbol(n, st2, symb[block[i-2]])
@@ -378,13 +367,13 @@ func (this *ANSRangeEncoder) encodeChunk(block []byte) {
 
 		for i0 >= 0 {
 			cur0 := int(block[i0])
-			n, st0 = this.encodeSymbol(n, st0, this.symbols[(cur0<<8)|prv0])
+			n, st0 = this.encodeSymbol(n, st0, symbols[(cur0<<8)|prv0])
 			cur1 := int(block[i1])
-			n, st1 = this.encodeSymbol(n, st1, this.symbols[(cur1<<8)|prv1])
+			n, st1 = this.encodeSymbol(n, st1, symbols[(cur1<<8)|prv1])
 			cur2 := int(block[i2])
-			n, st2 = this.encodeSymbol(n, st2, this.symbols[(cur2<<8)|prv2])
+			n, st2 = this.encodeSymbol(n, st2, symbols[(cur2<<8)|prv2])
 			cur3 := int(block[i3])
-			n, st3 = this.encodeSymbol(n, st3, this.symbols[(cur3<<8)|prv3])
+			n, st3 = this.encodeSymbol(n, st3, symbols[(cur3<<8)|prv3])
 			prv0 = cur0
 			prv1 = cur1
 			prv2 = cur2
@@ -396,10 +385,10 @@ func (this *ANSRangeEncoder) encodeChunk(block []byte) {
 		}
 
 		// Last symbols
-		n, st0 = this.encodeSymbol(n, st0, this.symbols[prv0])
-		n, st1 = this.encodeSymbol(n, st1, this.symbols[prv1])
-		n, st2 = this.encodeSymbol(n, st2, this.symbols[prv2])
-		n, st3 = this.encodeSymbol(n, st3, this.symbols[prv3])
+		n, st0 = this.encodeSymbol(n, st0, symbols[prv0])
+		n, st1 = this.encodeSymbol(n, st1, symbols[prv1])
+		n, st2 = this.encodeSymbol(n, st2, symbols[prv2])
+		n, st3 = this.encodeSymbol(n, st3, symbols[prv3])
 	}
 
 	n++
@@ -455,7 +444,7 @@ type encSymbol struct {
 	invFreq  uint32 // Fixed-point reciprocal frequency
 	bias     int32
 	cmplFreq uint16 // Complement of frequency: (1 << logRange) - freq
-	invShift uint16 // Reciprocal shift minus 32
+	invShift uint16 // Reciprocal shift
 }
 
 func (this *encSymbol) reset(cumFreq, freq int, logRange uint) {
@@ -466,31 +455,32 @@ func (this *encSymbol) reset(cumFreq, freq int, logRange uint) {
 
 	if freq < 2 {
 		this.invFreq = 0xFFFFFFFF
-		this.invShift = 0
+		this.invShift = 32
 		this.bias = int32(cumFreq + (1 << logRange) - 1)
 	} else {
 		shift := bits.Len32(uint32(freq - 1))
 
 		// Alverson, "Integer Division using reciprocals"
 		this.invFreq = uint32(((uint64(1) << (shift + 31)) + uint64(freq-1)) / uint64(freq))
-		this.invShift = uint16(shift - 1)
+		this.invShift = uint16(shift + 31)
 		this.bias = int32(cumFreq)
 	}
 }
 
 // ANSRangeDecoder Asymmetric Numeral System Decoder
 type ANSRangeDecoder struct {
-	bitstream     kanzi.InputBitStream
-	freqs         []int
-	symbols       []decSymbol
-	f2s           []byte // mapping frequency -> symbol
-	emptyContexts [256]bool
-	packed        []uint32
-	buffer        []byte
-	chunkSize     int
-	logRange      uint
-	order         uint
-	bsVersion     uint
+	bitstream           kanzi.InputBitStream
+	freqs               []int
+	symbols             []decSymbol
+	f2s                 []byte // mapping frequency -> symbol
+	emptyContexts       [256]bool
+	packedEmptyContexts []bool
+	packed              []uint32
+	buffer              []byte
+	chunkSize           int
+	logRange            uint
+	order               uint
+	bsVersion           uint
 }
 
 // NewANSRangeDecoder creates an instance of ANS decoder.
@@ -615,7 +605,7 @@ func NewANSRangeDecoderWithCtx(bs kanzi.InputBitStream, ctx *map[string]any, arg
 }
 
 // Decodes alphabet and frequencies from the bitstream
-func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int) (int, error) {
+func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int, usePackedOrder1 bool) (int, error) {
 	logRange := uint(8 + this.bitstream.ReadBits(3))
 
 	if this.order == 1 && logRange != this.logRange {
@@ -631,13 +621,18 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int) (int, err
 	res := 0
 	dim := int(255*this.order + 1)
 	scale := 1 << this.logRange
-	packed := this.order == 0 && this.logRange == 12
+	packed := this.bsVersion != 1 && ((this.order == 0 && this.logRange == 12) ||
+		(usePackedOrder1 && this.logRange == 11))
 
-	if packed && len(this.packed) < scale {
-		this.packed = make([]uint32, scale)
+	if packed && this.packed == nil {
+		this.packed = make([]uint32, dim*scale)
+
+		if this.order == 1 {
+			this.packedEmptyContexts = make([]bool, dim)
+		}
 	}
 
-	if len(this.f2s) < dim*scale {
+	if !packed && len(this.f2s) < dim*scale {
 		this.f2s = make([]byte, dim*scale)
 	}
 
@@ -660,8 +655,19 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int) (int, err
 				return alphabetSize, err
 			}
 
-			if this.order == 1 && !this.emptyContexts[k] {
-				// Empty ANS1 alphabets implicitly model the singleton {0}.
+			// Empty ANS1 alphabets implicitly model the singleton {0}.
+			if packed && this.order == 1 {
+				if !this.packedEmptyContexts[k] {
+					row := this.packed[k*scale : (k+1)*scale]
+					entry := uint32(scale-1) << 19
+
+					for j := range row {
+						row[j] = entry + uint32(j)
+					}
+
+					this.packedEmptyContexts[k] = true
+				}
+			} else if this.order == 1 && !this.emptyContexts[k] {
 				freq2sym := this.f2s[k<<this.logRange : (k+1)<<this.logRange]
 				clear(freq2sym)
 				this.symbols[k<<8].reset(0, scale, this.logRange)
@@ -732,13 +738,18 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int) (int, err
 			freqSym := f[s]
 
 			if packed {
-				// Each 12-bit slot stores symbol[8], frequency[12], and
-				// slot - cumulative frequency[12], replacing two decode lookups.
-				freq := min(freqSym, scale-1)
-				entry := uint32(s)<<24 | uint32(freq)<<12
+				freq := uint32(min(freqSym, scale-1))
+				entry := uint32(s)<<24 | freq<<12 // ANS0: symbol, frequency, offset.
 
-				for j := 0; j < freqSym; j++ {
-					this.packed[sum+j] = entry | uint32(j)
+				if this.order == 1 {
+					entry = freq<<19 | uint32(s)<<11 // ANS1: frequency, symbol, offset.
+				}
+
+				begin := k*scale + sum
+				row := this.packed[begin : begin+freqSym]
+
+				for j := range row {
+					row[j] = entry + uint32(j)
 				}
 			} else {
 				entries := freq2sym[sum : sum+freqSym]
@@ -753,7 +764,11 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int) (int, err
 			sum += freqSym
 		}
 
-		this.emptyContexts[k] = false
+		if packed && this.order == 1 {
+			this.packedEmptyContexts[k] = false
+		} else if !packed {
+			this.emptyContexts[k] = false
+		}
 
 		res += alphabetSize
 	}
@@ -780,7 +795,8 @@ func (this *ANSRangeDecoder) Read(block []byte) (int, error) {
 
 	for startChunk < end {
 		endChunk := min(startChunk+this.chunkSize, end)
-		alphabetSize, errH := this.decodeHeader(this.freqs, alphabet[:])
+		usePackedOrder1 := this.order == 1 && endChunk-startChunk >= _ANS_PACKED_MIN_CHUNK_SIZE
+		alphabetSize, errH := this.decodeHeader(this.freqs, alphabet[:], usePackedOrder1)
 
 		if errH != nil || alphabetSize == 0 {
 			return startChunk, errH
@@ -795,7 +811,7 @@ func (this *ANSRangeDecoder) Read(block []byte) (int, error) {
 			if this.bsVersion == 1 {
 				this.decodeChunkV1(block[startChunk:endChunk])
 			} else {
-				if this.decodeChunkV2(block[startChunk:endChunk]) == false {
+				if this.decodeChunkV2(block[startChunk:endChunk], usePackedOrder1) == false {
 					err = errors.New("Invalid bitstream: incorrect chunk size")
 					break
 				}
@@ -953,7 +969,7 @@ func (this *ANSRangeDecoder) decodeSymbolPacked(n int, st int, entry uint32) (in
 	return n, st
 }
 
-func (this *ANSRangeDecoder) decodeChunkV2(block []byte) bool {
+func (this *ANSRangeDecoder) decodeChunkV2(block []byte, usePackedOrder1 bool) bool {
 	// Read chunk size
 	sz := ReadVarInt(this.bitstream)
 
@@ -1055,7 +1071,53 @@ func (this *ANSRangeDecoder) decodeChunkV2(block []byte) bool {
 		for batch := 0; batch < quarter; batch += _ANS_DECODE_CHECK_INTERVAL >> 2 {
 			endBatch := min(batch+(_ANS_DECODE_CHECK_INTERVAL>>2), quarter)
 
-			if lr == 11 {
+			if lr == 11 && usePackedOrder1 {
+				packed := this.packed
+
+				for i0 < endBatch {
+					e3 := packed[(prv3<<11)+(st3&2047)]
+					e2 := packed[(prv2<<11)+(st2&2047)]
+					e1 := packed[(prv1<<11)+(st1&2047)]
+					e0 := packed[(prv0<<11)+(st0&2047)]
+					st3 = int(e3>>19)*(st3>>11) + int(e3&2047)
+					st2 = int(e2>>19)*(st2>>11) + int(e2&2047)
+					st1 = int(e1>>19)*(st1>>11) + int(e1&2047)
+					st0 = int(e0>>19)*(st0>>11) + int(e0&2047)
+
+					if st3 < _ANS_TOP {
+						st3 = (st3 << 16) | int(binary.BigEndian.Uint16(this.buffer[n:n+2]))
+						n += 2
+					}
+
+					if st2 < _ANS_TOP {
+						st2 = (st2 << 16) | int(binary.BigEndian.Uint16(this.buffer[n:n+2]))
+						n += 2
+					}
+
+					if st1 < _ANS_TOP {
+						st1 = (st1 << 16) | int(binary.BigEndian.Uint16(this.buffer[n:n+2]))
+						n += 2
+					}
+
+					if st0 < _ANS_TOP {
+						st0 = (st0 << 16) | int(binary.BigEndian.Uint16(this.buffer[n:n+2]))
+						n += 2
+					}
+
+					prv3 = int(byte(e3 >> 11))
+					block[i3] = byte(prv3)
+					prv2 = int(byte(e2 >> 11))
+					block[i2] = byte(prv2)
+					prv1 = int(byte(e1 >> 11))
+					block[i1] = byte(prv1)
+					prv0 = int(byte(e0 >> 11))
+					block[i0] = byte(prv0)
+					i0++
+					i1++
+					i2++
+					i3++
+				}
+			} else if lr == 11 {
 				for i0 < endBatch {
 					cur3 := this.f2s[(prv3<<11)+(st3&2047)]
 					block[i3] = cur3
