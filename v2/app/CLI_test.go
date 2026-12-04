@@ -123,7 +123,7 @@ func TestCLICorruptInputAndExitCodes(t *testing.T) {
 	if err := os.WriteFile(input, invalid, 0600); err != nil {
 		t.Fatal(err)
 	}
-	runCLI(t, kanzi.ERR_INVALID_FILE, "-d", "--input="+input, "--output="+output, "--verbose=0")
+	runCLI(t, kanzi.ERR_INVALID_FILE, "-d", "--input="+input, "--output="+output, "--rm", "--verbose=0")
 	got, err := os.ReadFile(input)
 	if err != nil || !bytes.Equal(got, invalid) {
 		t.Fatalf("corrupt input changed: %v", err)
