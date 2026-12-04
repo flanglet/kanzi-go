@@ -82,16 +82,20 @@ func (this *SRT) Forward(src, dst []byte) (uint, uint, error) {
 		if freq == 0 {
 			continue
 		}
+
 		pos := bytes.IndexByte(src, byte(c))
 		first[c] = pos
 		j := n
+
 		for j > 0 && first[r2s[j-1]] > pos {
 			r2s[j] = r2s[j-1]
 			j--
 		}
+
 		r2s[j] = byte(c)
 		n++
 	}
+
 	for i, c := range r2s[:n] {
 		s2r[c] = byte(i)
 	}
@@ -135,6 +139,7 @@ func (this *SRT) Forward(src, dst []byte) (uint, uint, error) {
 		}
 
 		i++
+
 		if i < count && src[i] == c {
 			end := srtRunEnd(src, i+1, count, c)
 			clear(dst[p : p+end-i])
@@ -153,14 +158,18 @@ func srtRunEnd(src []byte, pos, end int, value byte) int {
 	word := uint64(value) * 0x0101010101010101
 	for end-pos >= 8 {
 		diff := binary.LittleEndian.Uint64(src[pos:]) ^ word
+
 		if diff != 0 {
 			return pos + bits.TrailingZeros64(diff)/8
 		}
+
 		pos += 8
 	}
+
 	for pos < end && src[pos] == value {
 		pos++
 	}
+
 	return pos
 }
 
@@ -260,6 +269,7 @@ func (this *SRT) Inverse(src, dst []byte) (uint, uint, error) {
 	buckets := [256]int{}
 	bucketEnds := [256]int{}
 	r2s := [256]byte{}
+	seen := [256]bool{}
 
 	for i, bucketPos := 0, 0; i < nbSymbols; i++ {
 		c := symbols[i]
@@ -268,7 +278,14 @@ func (this *SRT) Inverse(src, dst []byte) (uint, uint, error) {
 			return 0, 0, errors.New("SRT inverse transform failed: invalid data")
 		}
 
-		r2s[src[bucketPos]] = c
+		rank := int(src[bucketPos])
+
+		if rank >= nbSymbols || seen[rank] {
+			return 0, 0, errors.New("SRT inverse transform failed: invalid data")
+		}
+
+		seen[rank] = true
+		r2s[rank] = c
 		buckets[c] = bucketPos + 1
 		bucketPos += int(freqs[c])
 
@@ -291,27 +308,38 @@ func (this *SRT) Inverse(src, dst []byte) (uint, uint, error) {
 		if pos < bucketEnds[c] && src[pos] == 0 {
 			end := srtRunEnd(src, pos+1, bucketEnds[c], 0)
 			run := end - pos
+
 			if run >= dataLength-i {
 				return 0, 0, errors.New("SRT inverse transform failed: invalid data")
 			}
+
 			word := uint64(c) * 0x0101010101010101
 			limit := i + run
+
 			for limit-i >= 8 {
 				binary.LittleEndian.PutUint64(dst[i:], word)
 				i += 8
 			}
+
 			for i < limit {
 				dst[i] = c
 				i++
 			}
+
 			buckets[c] = end
 			pos = end
 		}
 
 		dst[i] = c
 		i++
+
 		if pos < bucketEnds[c] {
 			r := src[pos]
+
+			if int(r) >= nbSymbols {
+				return 0, 0, errors.New("SRT inverse transform failed: invalid data")
+			}
+
 			buckets[c]++
 			copy(r2s[:r], r2s[1:int(r)+1])
 			r2s[r] = c
