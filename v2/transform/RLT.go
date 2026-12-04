@@ -81,7 +81,7 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 	}
 
 	dt := internal.DT_UNDEFINED
-	minRun := _RLT_RUN_THRESHOLD + 2 // 5 by default; 4 for TPAQ/TPAQX
+	minRun := _RLT_RUN_THRESHOLD + 2 // 5 by default; 4 for TPAQX
 
 	if this.ctx != nil {
 		if val, containsKey := (*this.ctx)["dataType"]; containsKey {
@@ -102,7 +102,7 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 				return 0, 0, errors.New("RLT forward transform failed: invalid entropy type")
 			}
 			entropyType := strings.ToUpper(entropyName)
-			if entropyType == "TPAQ" || entropyType == "TPAQX" {
+			if entropyType == "TPAQX" {
 				minRun = _RLT_RUN_THRESHOLD + 1
 			}
 		}
