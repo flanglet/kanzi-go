@@ -728,6 +728,11 @@ func (this *fileDecompressTask) call() (int, uint64, error) {
 		}
 	}
 
+	if err := output.Close(); err != nil {
+		fmt.Fprintf(os.Stderr, "Cannot close output file %q: %v\n", outputName, err)
+		return kanzi.ERR_WRITE_FILE, uint64(decoded), err
+	}
+
 	if verbosity >= 1 {
 		log.Println("", verbosity > 1)
 
