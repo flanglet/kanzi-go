@@ -1469,8 +1469,8 @@ func (this *Reader) validateHeaderless() error {
 			this.outputSize = 0 // 'not provided'
 		}
 
-		nbBlocks := int((this.outputSize + int64(this.blockSize-1)) / int64(this.blockSize))
-		this.nbInputBlocks = min(nbBlocks, _MAX_CONCURRENCY-1)
+		nbBlocks := (this.outputSize + int64(this.blockSize-1)) / int64(this.blockSize)
+		this.nbInputBlocks = int(min(nbBlocks, int64(_MAX_CONCURRENCY-1)))
 	}
 
 	return nil
@@ -1612,8 +1612,8 @@ func (this *Reader) readHeader() (err error) {
 				(*this.parentCtx)["outputSize"] = this.outputSize
 			}
 
-			nbBlocks := int((this.outputSize + int64(this.blockSize-1)) / int64(this.blockSize))
-			this.nbInputBlocks = min(nbBlocks, _MAX_CONCURRENCY-1)
+			nbBlocks := (this.outputSize + int64(this.blockSize-1)) / int64(this.blockSize)
+			this.nbInputBlocks = int(min(nbBlocks, int64(_MAX_CONCURRENCY-1)))
 		}
 
 		crcSize := uint(16)
@@ -2175,10 +2175,13 @@ func (this *decodingTask) decode(res *decodingTaskResult) {
 		}
 
 		read -= uint64(len(blockHeader.bytes) << 3)
-	} else if uint64(int(encodedBlockBytes)) != encodedBlockBytes {
-		// The largest encoded lengths do not fit in an int on 32-bit targets.
-		res.err = &IOError{msg: "Invalid block size", code: kanzi.ERR_BLOCK_SIZE}
-		return
+	} else {
+		maxLegacyBlockBytes := min(max(uint64(maxTransformedCopyLength)+64, uint64(_STREAM_DEFAULT_BUFFER_SIZE)), uint64(0x7FFFFFFF))
+
+		if uint64(int(encodedBlockBytes)) != encodedBlockBytes || encodedBlockBytes > maxLegacyBlockBytes {
+			res.err = &IOError{msg: "Invalid block size", code: kanzi.ERR_BLOCK_SIZE}
+			return
+		}
 	}
 
 	r := int(encodedBlockBytes)
@@ -2273,6 +2276,25 @@ func (this *decodingTask) decode(res *decodingTaskResult) {
 		// Error => cancel concurrent decoding tasks
 		errMsg := fmt.Sprintf("Invalid compressed block size: %d", preTransformLength)
 		res.err = &IOError{msg: errMsg, code: kanzi.ERR_BLOCK_SIZE}
+		return
+	}
+
+	checksumSize := uint64(0)
+
+	if this.hasher64 != nil {
+		checksumSize = 8
+	} else if this.hasher32 != nil {
+		checksumSize = 4
+	}
+
+	minEncodedBlockBytes := uint64(len(blockHeader.bytes)) + checksumSize
+
+	if transformedCopy {
+		minEncodedBlockBytes += uint64(preTransformLength)
+	}
+
+	if encodedBlockLength < (minEncodedBlockBytes << 3) {
+		res.err = &IOError{msg: "Invalid block size", code: kanzi.ERR_BLOCK_SIZE}
 		return
 	}
 
