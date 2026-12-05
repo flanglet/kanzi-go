@@ -110,102 +110,129 @@ func (this *DefaultInputBitStream) ReadArray(bits []byte, count uint) uint {
 
 	// Byte aligned cursor ?
 	if this.availBits&7 == 0 {
-		if this.availBits == 0 {
-			this.current, this.availBits = this.pull()
-		}
-
-		// Empty this.current
+		// Drain any whole bytes already cached in this.current
 		for this.availBits != 0 && remaining >= 8 {
-			bits[start] = byte(this.ReadBits(8))
+			this.availBits -= 8
+			bits[start] = byte(this.current >> this.availBits)
 			start++
 			remaining -= 8
 		}
 
-		availBytes := this.maxPosition + 1 - this.position
+		if remaining >= 8 {
+			availBytes := this.maxPosition + 1 - this.position
+			remBytes := remaining >> 3
 
-		// Copy internal buffer to bits array
-		for (remaining >> 3) > availBytes {
-			copy(bits[start:], this.buffer[this.position:this.maxPosition+1])
-			this.position = this.maxPosition + 1
-			start += availBytes
-			remaining -= (availBytes << 3)
-
-			if _, err := this.readFromInputStream(len(this.buffer)); err != nil {
-				panic(err)
+			// First drain any bytes still sitting in the internal buffer
+			if availBytes > 0 {
+				copyBytes := min(remBytes, availBytes)
+				copy(bits[start:start+copyBytes], this.buffer[this.position:this.position+copyBytes])
+				this.position += copyBytes
+				start += copyBytes
+				remBytes -= copyBytes
+				remaining -= copyBytes << 3
 			}
 
-			availBytes = this.maxPosition + 1 - this.position
-		}
+			// For large aligned reads, bypass the internal buffer and read directly
+			// into the destination slice to avoid an extra copy.
+			if remBytes >= len(this.buffer) {
+				this.read += int64(this.position << 3)
+				this.position = 0
+				this.maxPosition = -1
 
-		r := (remaining >> 6) << 3
-
-		if r > 0 {
-			copy(bits[start:start+r], this.buffer[this.position:this.position+r])
-			this.position += r
-			start += r
-			remaining -= (r << 3)
-		}
-	} else {
-		// Not byte aligned
-		r := 64 - this.availBits
-		a := this.availBits
-
-		for remaining >= 256 {
-			if this.position+32 > this.maxPosition {
-				v0 := this.current
-				this.current, this.availBits = this.pull()
-
-				if this.availBits < r {
-					panic("No more data to read in the bitstream")
+				if this.pendingErr != nil {
+					panic(this.pendingErr)
 				}
 
-				this.availBits -= r
-				binary.BigEndian.PutUint64(bits[start:start+8], (v0<<r)|(this.current>>uint(this.availBits)))
-				start += 8
-				remaining -= 64
-				continue
+				for remBytes >= len(this.buffer) {
+					size, err := this.is.Read(bits[start : start+remBytes])
+
+					if size <= 0 {
+						if err != nil {
+							panic(err)
+						}
+
+						panic(errors.New("No more data to read in the bitstream"))
+					}
+
+					this.read += int64(size << 3)
+					start += size
+					remBytes -= size
+					remaining -= size << 3
+
+					if err != nil {
+						this.pendingErr = err
+						break
+					}
+				}
 			}
 
-			bytes := (remaining >> 8) << 5
-			avail := ((this.maxPosition + 1 - this.position) >> 5) << 5
-			if bytes > avail {
-				bytes = avail
+			// Refill the internal buffer for any remaining whole bytes
+			for remBytes > 0 {
+				got, err := this.readFromInputStream(len(this.buffer))
+
+				if err != nil {
+					panic(err)
+				}
+
+				copyBytes := min(remBytes, got)
+				copy(bits[start:start+copyBytes], this.buffer[this.position:this.position+copyBytes])
+				this.position += copyBytes
+				start += copyBytes
+				remBytes -= copyBytes
+				remaining -= copyBytes << 3
 			}
-
-			src := this.buffer[this.position : this.position+bytes]
-			dst := bits[start : start+bytes]
-			current := this.current
-
-			for offset := 0; offset < bytes; offset += 32 {
-				v1 := binary.BigEndian.Uint64(src[offset:])
-				v2 := binary.BigEndian.Uint64(src[offset+8:])
-				v3 := binary.BigEndian.Uint64(src[offset+16:])
-				v4 := binary.BigEndian.Uint64(src[offset+24:])
-				binary.BigEndian.PutUint64(dst[offset:], (current<<r)|(v1>>a))
-				binary.BigEndian.PutUint64(dst[offset+8:], (v1<<r)|(v2>>a))
-				binary.BigEndian.PutUint64(dst[offset+16:], (v2<<r)|(v3>>a))
-				binary.BigEndian.PutUint64(dst[offset+24:], (v3<<r)|(v4>>a))
-				current = v4
-			}
-
-			this.current = current
-			this.position += bytes
-			start += bytes
-			remaining -= bytes << 3
+		}
+	} else if remaining >= 64 {
+		// Not byte aligned: drain whole bytes from this.current so availBits is in [1..7].
+		// Each output byte then combines the low 'shr' bits of the previous input byte
+		// with the high 'shl = 8 - shr' bits of the next input byte.
+		for this.availBits >= 8 {
+			this.availBits -= 8
+			bits[start] = byte(this.current >> this.availBits)
+			start++
+			remaining -= 8
 		}
 
-		for remaining >= 64 {
-			v := this.current
-			this.current, this.availBits = this.pull()
+		shr := this.availBits
+		shl := 8 - shr
+		remBytes := remaining >> 3
 
-			if this.availBits < r {
-				panic("No more data to read in the bitstream")
+		for remBytes > 0 {
+			if this.position > this.maxPosition {
+				if _, err := this.readFromInputStream(len(this.buffer)); err != nil {
+					panic(err)
+				}
 			}
 
-			this.availBits -= r
-			binary.BigEndian.PutUint64(bits[start:start+8], (v<<r)|(this.current>>uint(this.availBits)))
-			start += 8
-			remaining -= 64
+			availBytes := this.maxPosition + 1 - this.position
+			n := min(remBytes, availBytes)
+			src := this.buffer[this.position : this.position+n]
+			dst := bits[start : start+n]
+
+			// First byte stitches the leftover bits in this.current with src[0]
+			dst[0] = byte((uint(byte(this.current)) << shl) | (uint(src[0]) >> shr))
+
+			k := 1
+
+			// Process 8 bytes at a time: shifting a big-endian 64-bit word left by 'shl'
+			// aligns bytes 0..6 directly, leaving only the low 'shl' bits of byte 7 to OR in.
+			for ; k+8 <= n; k += 8 {
+				prev := binary.BigEndian.Uint64(src[k-1:])
+				out := (prev << shl) | (uint64(src[k+7]) >> shr)
+				binary.BigEndian.PutUint64(dst[k:], out)
+			}
+
+			// Scalar tail for the remaining < 8 bytes in this buffer chunk
+			for ; k < n; k++ {
+				dst[k] = byte((uint(src[k-1]) << shl) | (uint(src[k]) >> shr))
+			}
+
+			// Carry the unconsumed low 'shr' bits of the last read byte in this.current
+			this.current = uint64(src[n-1])
+			this.position += n
+			start += n
+			remBytes -= n
+			remaining -= n << 3
 		}
 	}
 

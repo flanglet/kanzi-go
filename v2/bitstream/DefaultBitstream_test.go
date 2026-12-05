@@ -53,25 +53,27 @@ func (this *shortWriteCloser) Close() error {
 
 func TestBitStreamAligned(b *testing.T) {
 	if err := testCorrectnessAligned1(); err != nil {
-		b.Error(err)
+		b.Errorf("seed=0x42495453: %v", err)
 	}
 
 	if err := testCorrectnessAligned2(); err != nil {
-		b.Error(err)
+		b.Errorf("seed=0x42495453: %v", err)
 	}
 }
 
 func TestBitStreamMisaligned(b *testing.T) {
 	if err := testCorrectnessMisaligned1(); err != nil {
-		b.Error(err)
+		b.Errorf("seed=0x42495453: %v", err)
 	}
 
 	if err := testCorrectnessMisaligned2(); err != nil {
-		b.Error(err)
+		b.Errorf("seed=0x42495453: %v", err)
 	}
 }
 
 func testCorrectnessAligned1() error {
+	rng := rand.New(rand.NewSource(0x42495453)) // Reproducible bitstream inputs.
+
 	fmt.Printf("Correctness Test - write long - byte aligned\n")
 	values := make([]int, 100)
 
@@ -112,9 +114,9 @@ func testCorrectnessAligned1() error {
 
 		for i := range values {
 			if test < 5 {
-				values[i] = rand.Intn(test*1000 + 100)
+				values[i] = rng.Intn(test*1000 + 100)
 			} else {
-				values[i] = rand.Intn(1 << 31)
+				values[i] = rng.Intn(1 << 31)
 			}
 
 			fmt.Printf("%v ", values[i])
@@ -182,6 +184,8 @@ func testCorrectnessAligned1() error {
 }
 
 func testCorrectnessMisaligned1() error {
+	rng := rand.New(rand.NewSource(0x42495453)) // Reproducible bitstream inputs.
+
 	fmt.Printf("Correctness Test - write long - not byte aligned\n")
 	values := make([]int, 100)
 
@@ -227,9 +231,9 @@ func testCorrectnessMisaligned1() error {
 
 		for i := range values {
 			if test < 5 {
-				values[i] = rand.Intn(test*1000 + 100)
+				values[i] = rng.Intn(test*1000 + 100)
 			} else {
-				values[i] = rand.Intn(1 << 31)
+				values[i] = rng.Intn(1 << 31)
 			}
 
 			mask := (1 << (1 + uint(i&63))) - 1
@@ -301,6 +305,8 @@ func testCorrectnessMisaligned1() error {
 }
 
 func testCorrectnessAligned2() error {
+	rng := rand.New(rand.NewSource(0x42495453)) // Reproducible bitstream inputs.
+
 	fmt.Printf("Correctness Test - write array - byte aligned\n")
 	input := make([]byte, 100)
 	output := make([]byte, 100)
@@ -315,9 +321,9 @@ func testCorrectnessAligned2() error {
 
 		for i := range input {
 			if test < 5 {
-				input[i] = byte(rand.Intn(test*1000 + 100))
+				input[i] = byte(rng.Intn(test*1000 + 100))
 			} else {
-				input[i] = byte(rand.Intn(1 << 31))
+				input[i] = byte(rng.Intn(1 << 31))
 			}
 
 			fmt.Printf("%v ", input[i])
@@ -384,6 +390,8 @@ func testCorrectnessAligned2() error {
 }
 
 func testCorrectnessMisaligned2() error {
+	rng := rand.New(rand.NewSource(0x42495453)) // Reproducible bitstream inputs.
+
 	fmt.Printf("Correctness Test - write array - not byte aligned\n")
 	input := make([]byte, 100)
 	output := make([]byte, 100)
@@ -398,9 +406,9 @@ func testCorrectnessMisaligned2() error {
 
 		for i := range input {
 			if test < 5 {
-				input[i] = byte(rand.Intn(test*1000 + 100))
+				input[i] = byte(rng.Intn(test*1000 + 100))
 			} else {
-				input[i] = byte(rand.Intn(1 << 31))
+				input[i] = byte(rng.Intn(1 << 31))
 			}
 
 			fmt.Printf("%v ", input[i])

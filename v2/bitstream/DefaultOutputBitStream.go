@@ -112,92 +112,143 @@ func (this *DefaultOutputBitStream) WriteArray(bits []byte, count uint) uint {
 		panic(fmt.Errorf("Invalid length: %d (must be in [1..%d])", count, len(bits)<<3))
 	}
 
+	if count == 0 {
+		return 0
+	}
+
 	remaining := int(count)
 	start := 0
 
 	// Byte aligned cursor ?
 	if this.availBits&7 == 0 {
-		// Fill up this.current
-		for (this.availBits != 64) && (remaining >= 8) {
-			this.WriteBits(uint64(bits[start]), 8)
-			start++
-			remaining -= 8
+		// Flush whole bytes already cached in this.current into this.buffer
+		for this.availBits < 64 {
+			this.buffer[this.position] = byte(this.current >> 56)
+			this.position++
+			this.current <<= 8
+			this.availBits += 8
+
+			if this.position >= len(this.buffer)-8 {
+				if err := this.flush(); err != nil {
+					panic(err)
+				}
+			}
 		}
 
+		remBytes := remaining >> 3
+
+		// For large aligned writes, flush the internal buffer and write directly
+		// to the underlying stream to avoid an extra copy.
+		if remBytes >= len(this.buffer) {
+			if this.position > 0 {
+				if err := this.flush(); err != nil {
+					panic(err)
+				}
+			}
+
+			buf := bits[start : start+remBytes]
+
+			for len(buf) > 0 {
+				n, err := this.os.Write(buf)
+
+				if err != nil {
+					panic(err)
+				}
+
+				if n <= 0 || n > len(buf) {
+					panic(io.ErrShortWrite)
+				}
+
+				buf = buf[n:]
+			}
+
+			this.written += int64(remBytes) << 3
+			start += remBytes
+			remaining -= remBytes << 3
+			remBytes = 0
+		}
+
+		// Copy any remaining whole bytes into the internal buffer
 		maxPos := len(this.buffer) - 8
 
-		// Copy bits array to internal buffer
-		for remaining>>3 >= maxPos-this.position {
-			copy(this.buffer[this.position:], bits[start:start+maxPos-this.position])
-			start += (maxPos - this.position)
-			remaining -= ((maxPos - this.position) << 3)
-			this.position = maxPos
+		for remBytes > 0 {
+			space := maxPos - this.position
 
-			if err := this.flush(); err != nil {
-				panic(err)
+			if remBytes >= space {
+				copy(this.buffer[this.position:], bits[start:start+space])
+				start += space
+				remBytes -= space
+				remaining -= space << 3
+				this.position = maxPos
+
+				if err := this.flush(); err != nil {
+					panic(err)
+				}
+			} else {
+				copy(this.buffer[this.position:], bits[start:start+remBytes])
+				start += remBytes
+				this.position += remBytes
+				remaining -= remBytes << 3
+				break
+			}
+		}
+	} else if remaining >= 64 {
+		// Not byte aligned: flush whole bytes from this.current so usedBits (64 - availBits)
+		// is in [1..7]. Each output byte then combines the low 'freeBits' of the previous
+		// input byte with the high 'usedBits' of the next input byte.
+		for this.availBits <= 56 {
+			this.buffer[this.position] = byte(this.current >> 56)
+			this.position++
+			this.current <<= 8
+			this.availBits += 8
+
+			if this.position >= len(this.buffer)-8 {
+				if err := this.flush(); err != nil {
+					panic(err)
+				}
 			}
 		}
 
-		r := (remaining >> 6) << 3
+		shr := 64 - this.availBits // usedBits in [1..7]
+		shl := 8 - shr             // freeBits in [1..7]
+		maxPos := len(this.buffer) - 8
+		remBytes := remaining >> 3
 
-		if r > 0 {
-			copy(this.buffer[this.position:], bits[start:start+r])
-			start += r
-			this.position += r
-			remaining -= (r << 3)
-		}
-	} else {
-		// Not byte aligned
-		if remaining >= 64 {
-			r := 64 - this.availBits
-			a := this.availBits
-
-			for remaining >= 256 {
-				if this.position >= len(this.buffer)-32 {
-					if err := this.flush(); err != nil {
-						panic(err)
-					}
+		for remBytes > 0 {
+			if this.position >= maxPos {
+				if err := this.flush(); err != nil {
+					panic(err)
 				}
-
-				bytes := (remaining >> 8) << 5
-				avail := ((len(this.buffer) - 8 - this.position) >> 5) << 5
-				if bytes > avail {
-					bytes = avail
-				}
-
-				src := bits[start : start+bytes]
-				dst := this.buffer[this.position : this.position+bytes]
-				current := this.current
-
-				for offset := 0; offset < bytes; offset += 32 {
-					val1 := binary.BigEndian.Uint64(src[offset:])
-					val2 := binary.BigEndian.Uint64(src[offset+8:])
-					val3 := binary.BigEndian.Uint64(src[offset+16:])
-					val4 := binary.BigEndian.Uint64(src[offset+24:])
-					binary.BigEndian.PutUint64(dst[offset:], current|(val1>>r))
-					binary.BigEndian.PutUint64(dst[offset+8:], (val1<<a)|(val2>>r))
-					binary.BigEndian.PutUint64(dst[offset+16:], (val2<<a)|(val3>>r))
-					binary.BigEndian.PutUint64(dst[offset+24:], (val3<<a)|(val4>>r))
-					current = val4 << a
-				}
-
-				this.current = current
-				this.availBits = 64
-				this.position += bytes
-				start += bytes
-				remaining -= bytes << 3
 			}
 
-			for remaining >= 64 {
-				val := binary.BigEndian.Uint64(bits[start:])
-				this.push(this.current | (val >> r))
-				this.availBits = 64
-				this.current = val << a
-				start += 8
-				remaining -= 64
+			n := min(remBytes, maxPos-this.position)
+			src := bits[start : start+n]
+			dst := this.buffer[this.position : this.position+n]
+
+			// First byte stitches the pending high bits in this.current with src[0]
+			dst[0] = byte(uint(byte(this.current>>56)) | (uint(src[0]) >> shr))
+
+			k := 1
+
+			// Process 8 bytes at a time: shifting a big-endian 64-bit word left by 'shl'
+			// aligns bytes 0..6 directly, leaving only the low 'shl' bits of byte 7 to OR in.
+			for ; k+8 <= n; k += 8 {
+				prev := binary.BigEndian.Uint64(src[k-1:])
+				out := (prev << shl) | (uint64(src[k+7]) >> shr)
+				binary.BigEndian.PutUint64(dst[k:], out)
 			}
 
-			this.availBits = a
+			// Scalar tail for the remaining < 8 bytes in this buffer chunk
+			for ; k < n; k++ {
+				dst[k] = byte((uint(src[k-1]) << shl) | (uint(src[k]) >> shr))
+			}
+
+			// Carry the unconsumed low 'shr' bits of the last written byte at the top of this.current
+			this.current = uint64(byte(uint(src[n-1])<<shl)) << 56
+			this.position += n
+			start += n
+			remBytes -= n
+			remaining -= n << 3
 		}
 	}
 
