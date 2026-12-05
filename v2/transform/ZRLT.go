@@ -152,20 +152,30 @@ func (this *ZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 	srcEnd, dstEnd := uint(len(src)), uint(len(dst))
 	srcIdx, dstIdx := uint(0), uint(0)
 	runLength := uint(0)
+	runStart := uint(0)
 	var err error
 
 	for {
 		if src[srcIdx] <= 1 {
 			// Generate the run length bit by bit (but force MSB)
 			runLength = 1
+			runStart = srcIdx
 
 			for src[srcIdx] <= 1 {
 				runLength += (runLength + uint(src[srcIdx]))
 				srcIdx++
 
 				if srcIdx >= srcEnd {
+					if srcIdx-runStart >= 32 {
+						return uint(srcIdx), uint(dstIdx), errors.New("ZRLT inverse transform failed: run length overflow")
+					}
+
 					goto End
 				}
+			}
+
+			if srcIdx-runStart >= 32 {
+				return uint(srcIdx), uint(dstIdx), errors.New("ZRLT inverse transform failed: run length overflow")
 			}
 
 			runLength--
