@@ -189,7 +189,7 @@ func GetType(entropyName string) (uint32, error) {
 	case "HUFFMAN1":
 		return HUFFMAN1_TYPE, nil
 
-	case "ANS0":
+	case "ANS", "ANS0":
 		return ANS0_TYPE, nil
 
 	case "ANS1":
