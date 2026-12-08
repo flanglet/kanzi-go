@@ -17,6 +17,7 @@ package entropy
 
 import (
 	"fmt"
+	"math/bits"
 
 	kanzi "github.com/flanglet/kanzi-go/v2"
 )
@@ -97,20 +98,17 @@ func DecodeAlphabet(ibs kanzi.InputBitStream, alphabet []int) (int, error) {
 
 	// Decode presence flags
 	for i := 0; i <= lastMask; i++ {
-		n := i * 8
-		for j := 0; j < 8; j++ {
-			bit := int(masks[i]>>uint(j)) & 1
+		m := uint(masks[i])
+		n := i << 3
 
-			if bit == 0 {
-				continue
-			}
-
+		for m != 0 {
 			if count >= len(alphabet) {
 				return count, fmt.Errorf("Invalid bitstream: incorrect alphabet size: %v", count+1)
 			}
 
-			alphabet[count] = n + j
+			alphabet[count] = n + bits.TrailingZeros(m)
 			count++
+			m &= m - 1
 		}
 	}
 
@@ -150,24 +148,20 @@ func NormalizeFrequencies(freqs []int, alphabet []int, totalFreq, scale int) (in
 	sumScaledFreq := 0
 	sumFreq := 0
 	idxMax := 0
+	inv := ((uint64(scale) << 32) + uint64(totalFreq>>1)) / uint64(totalFreq)
 
 	// Scale frequencies by squeezing/stretching distribution over complete range
 	for i := range alphabet {
-		alphabet[i] = 0
 		f := freqs[i]
 
 		if f == 0 {
 			continue
 		}
 
-		sf := int64(freqs[i]) * int64(scale)
-		var scaledFreq int
+		scaledFreq := int(((uint64(f) * inv) + (1 << 31)) >> 32)
 
-		if sf <= int64(totalFreq) {
-			// Quantum of frequency
+		if scaledFreq == 0 {
 			scaledFreq = 1
-		} else {
-			scaledFreq = int((sf + (int64(totalFreq) >> 1)) / int64(totalFreq))
 		}
 
 		alphabet[alphabetSize] = i
@@ -255,16 +249,18 @@ func NormalizeFrequencies(freqs []int, alphabet []int, totalFreq, scale int) (in
 // WriteVarInt writes the provided value to the bitstream as a VarInt.
 // Returns the number of bytes written.
 func WriteVarInt(bs kanzi.OutputBitStream, value uint32) int {
-	res := 1
+	packed := uint64(0)
+	bytes := uint(1)
 
 	for value >= 128 {
-		bs.WriteBits(uint64(0x80|(value&0x7F)), 8)
+		packed = (packed << 8) | uint64(0x80|(value&0x7F))
 		value >>= 7
-		res++
+		bytes++
 	}
 
-	bs.WriteBits(uint64(value), 8)
-	return res
+	packed = (packed << 8) | uint64(value)
+	bs.WriteBits(packed, bytes<<3)
+	return int(bytes)
 }
 
 // ReadVarInt reads a VarInt from the bitstream and returns it as an uint32.
