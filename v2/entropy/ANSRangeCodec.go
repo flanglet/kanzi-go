@@ -470,7 +470,6 @@ func (this *encSymbol) reset(cumFreq, freq int, logRange uint) {
 // ANSRangeDecoder Asymmetric Numeral System Decoder
 type ANSRangeDecoder struct {
 	bitstream           kanzi.InputBitStream
-	freqs               []int
 	symbols             []decSymbol
 	f2s                 []byte // mapping frequency -> symbol
 	emptyContexts       [256]bool
@@ -530,11 +529,8 @@ func NewANSRangeDecoder(bs kanzi.InputBitStream, args ...uint) (*ANSRangeDecoder
 	this.bitstream = bs
 	this.chunkSize = int(chkSize)
 	this.order = order
-	dim := int(255*order + 1)
-	this.freqs = make([]int, dim*256)
 	this.buffer = make([]byte, 0)
 	this.f2s = make([]byte, 0)
-	this.symbols = make([]decSymbol, dim*256)
 	this.bsVersion = 6
 	this.logRange = _DEFAULT_ANS_LOG_RANGE
 	return this, nil
@@ -595,17 +591,14 @@ func NewANSRangeDecoderWithCtx(bs kanzi.InputBitStream, ctx *map[string]any, arg
 	this.bitstream = bs
 	this.chunkSize = int(chkSize)
 	this.order = order
-	dim := int(255*order + 1)
-	this.freqs = make([]int, dim*256)
 	this.buffer = make([]byte, 0)
 	this.f2s = make([]byte, 0)
-	this.symbols = make([]decSymbol, dim*256)
 	this.bsVersion = bsVersion
 	return this, nil
 }
 
 // Decodes alphabet and frequencies from the bitstream
-func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int, usePackedOrder1 bool) (int, error) {
+func (this *ANSRangeDecoder) decodeHeader(alphabet []int, usePackedOrder1 bool) (int, error) {
 	logRange := uint(8 + this.bitstream.ReadBits(3))
 
 	if this.order == 1 && logRange != this.logRange {
@@ -624,16 +617,22 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int, usePacked
 	packed := this.bsVersion != 1 && ((this.order == 0 && this.logRange == 12) ||
 		(usePackedOrder1 && this.logRange == 11))
 
-	if packed && this.packed == nil {
-		this.packed = make([]uint32, dim*scale)
+	if packed {
+		if this.packed == nil {
+			this.packed = make([]uint32, dim*scale)
 
-		if this.order == 1 {
-			this.packedEmptyContexts = make([]bool, dim)
+			if this.order == 1 {
+				this.packedEmptyContexts = make([]bool, dim)
+			}
 		}
-	}
+	} else {
+		if this.symbols == nil {
+			this.symbols = make([]decSymbol, dim*256)
+		}
 
-	if !packed && len(this.f2s) < dim*scale {
-		this.f2s = make([]byte, dim*scale)
+		if len(this.f2s) < dim*scale {
+			this.f2s = make([]byte, dim*scale)
+		}
 	}
 
 	llr := uint(3)
@@ -641,6 +640,8 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int, usePacked
 	for 1<<llr <= this.logRange {
 		llr++
 	}
+
+	var f [256]int
 
 	for k := 0; k < dim; k++ {
 		alphabetSize, err := DecodeAlphabet(this.bitstream, alphabet)
@@ -676,8 +677,6 @@ func (this *ANSRangeDecoder) decodeHeader(frequencies, alphabet []int, usePacked
 
 			continue
 		}
-
-		f := frequencies[k<<8 : (k+1)<<8]
 
 		chkSize := 8
 
@@ -796,7 +795,7 @@ func (this *ANSRangeDecoder) Read(block []byte) (int, error) {
 	for startChunk < end {
 		endChunk := min(startChunk+this.chunkSize, end)
 		usePackedOrder1 := this.order == 1 && endChunk-startChunk >= _ANS_PACKED_MIN_CHUNK_SIZE
-		alphabetSize, errH := this.decodeHeader(this.freqs, alphabet[:], usePackedOrder1)
+		alphabetSize, errH := this.decodeHeader(alphabet[:], usePackedOrder1)
 
 		if errH != nil || alphabetSize == 0 {
 			return startChunk, errH
@@ -989,16 +988,17 @@ func (this *ANSRangeDecoder) decodeChunkV2(block []byte, usePackedOrder1 bool) b
 
 	size := min(this.chunkSize, len(block))
 	extra := max(size>>3, min(size, 1<<16))
-	minBufSize := size + extra + _ANS_PAYLOAD_GUARD
+	maxPayloadSize := size + extra
+	szBytes := int(sz)
+
+	if szBytes > maxPayloadSize {
+		return false
+	}
+
+	minBufSize := szBytes + _ANS_PAYLOAD_GUARD
 
 	if len(this.buffer) < minBufSize {
 		this.buffer = make([]byte, minBufSize)
-	}
-
-	szBytes := int(sz)
-
-	if szBytes > len(this.buffer)-_ANS_PAYLOAD_GUARD {
-		return false
 	}
 
 	// Read compressed data
