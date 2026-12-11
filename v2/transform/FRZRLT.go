@@ -143,11 +143,24 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 	for i := range r2s {
 		r2s[i] = byte(i)
 	}
+	keepMask := [8]uint64{
+		0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFF0000,
+		0xFFFFFFFFFF000000, 0xFFFFFFFF00000000,
+		0xFFFFFF00000000FF, 0xFFFF0000000000FF,
+		0xFF000000000000FF, 0x00000000000000FF,
+	}
+	shiftMask := [8]uint64{
+		0x0000000000000000, 0x000000000000FF00,
+		0x0000000000FFFF00, 0x00000000FFFFFF00,
+		0x000000FFFFFF0000, 0x0000FFFFFFFF0000,
+		0x00FFFFFFFFFF0000, 0xFFFFFFFFFFFF0000,
+	}
+	r07 := uint64(0x0706050403020100)
 	srcIdx, dstIdx := 0, 0
 	for srcIdx < len(src) {
 		val := src[srcIdx]
 		if val <= 1 {
-			c0 := r2s[0]
+			c0 := byte(r07)
 			if srcIdx+1 < len(src) && src[srcIdx+1] > 1 {
 				runLength := 1 + int(val)
 				if runLength > len(dst)-dstIdx {
@@ -178,8 +191,16 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 					}
 				}
 				runLength := int(run - 1)
-				for i := 0; i < runLength; i++ {
-					dst[dstIdx+i] = c0
+				if runLength <= 16 && dstIdx+16 <= len(dst) {
+					c8 := uint64(c0) * 0x0101010101010101
+					binary.LittleEndian.PutUint64(dst[dstIdx:], c8)
+					if runLength > 8 {
+						binary.LittleEndian.PutUint64(dst[dstIdx+8:], c8)
+					}
+				} else {
+					for i := 0; i < runLength; i++ {
+						dst[dstIdx+i] = c0
+					}
 				}
 				dstIdx += runLength
 				if srcIdx == len(src) {
@@ -202,18 +223,26 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 			rank = int(val) - 1
 			srcIdx++
 		}
-		c := r2s[rank]
-		dst[dstIdx] = c
-		dstIdx++
-		pos := rank >> 2
-		if rank-pos <= 8 {
-			for k := rank; k > pos; k-- {
-				r2s[k] = r2s[k-1]
-			}
+		if rank < 8 {
+			c := (r07 >> uint(rank<<3)) & 0xFF
+			dst[dstIdx] = byte(c)
+			dstIdx++
+			r07 = (r07 & keepMask[rank]) | ((r07 << 8) & shiftMask[rank]) | (c << uint((rank&4)<<1))
 		} else {
-			copy(r2s[pos+1:rank+1], r2s[pos:rank])
+			c := r2s[rank]
+			dst[dstIdx] = c
+			dstIdx++
+			pos := rank >> 2
+			if pos < 8 {
+				binary.LittleEndian.PutUint64(r2s[:], r07)
+				copy(r2s[pos+1:rank+1], r2s[pos:rank])
+				r2s[pos] = c
+				r07 = binary.LittleEndian.Uint64(r2s[:])
+			} else {
+				copy(r2s[pos+1:rank+1], r2s[pos:rank])
+				r2s[pos] = c
+			}
 		}
-		r2s[pos] = c
 	}
 	return uint(srcIdx), uint(dstIdx), nil
 }

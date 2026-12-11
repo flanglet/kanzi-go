@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 
 	internal "github.com/flanglet/kanzi-go/v2/internal"
 )
@@ -76,19 +77,42 @@ func (this *ZRLT) Forward(src, dst []byte) (uint, uint, error) {
 
 	for srcIdx < srcEnd {
 		if src[srcIdx] == 0 {
-			runStart := srcIdx - 1
-			srcIdx++
+			runLength := uint(1)
 
-			for srcIdx+1 < srcEnd && src[srcIdx]|src[srcIdx+1] == 0 {
-				srcIdx += 2
+			if srcIdx+1 < srcEnd && src[srcIdx+1] == 0 {
+				runLength = 2
+
+				for srcIdx+runLength+8 <= srcEnd {
+					w := binary.LittleEndian.Uint64(src[srcIdx+runLength:])
+
+					if w != 0 {
+						runLength += uint(bits.TrailingZeros64(w) >> 3)
+						break
+					}
+
+					runLength += 8
+				}
+
+				for srcIdx+runLength < srcEnd && src[srcIdx+runLength] == 0 {
+					runLength++
+				}
 			}
 
-			for srcIdx < srcEnd && src[srcIdx] == 0 {
-				srcIdx++
+			srcIdx += runLength
+
+			if runLength <= 2 {
+				if dstIdx >= dstEnd {
+					res = false
+					break
+				}
+
+				dst[dstIdx] = byte(runLength - 1)
+				dstIdx++
+				continue
 			}
 
 			// Encode length
-			runLength := srcIdx - runStart
+			runLength++
 			log2 := internal.Log2NoCheck(uint32(runLength))
 
 			if dstIdx >= dstEnd-uint(log2) {
@@ -157,6 +181,26 @@ func (this *ZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 
 	for {
 		if src[srcIdx] <= 1 {
+			val := uint(src[srcIdx])
+
+			if srcIdx+1 < srcEnd && src[srcIdx+1] > 1 {
+				rl := 1 + val
+
+				if rl > dstEnd-dstIdx {
+					return srcIdx, dstIdx, errors.New("ZRLT inverse transform failed: output buffer is too small")
+				}
+
+				dst[dstIdx] = 0
+
+				if val != 0 {
+					dst[dstIdx+1] = 0
+				}
+
+				dstIdx += rl
+				srcIdx++
+				continue
+			}
+
 			// Generate the run length bit by bit (but force MSB)
 			runLength = 1
 			runStart = srcIdx
@@ -184,30 +228,32 @@ func (this *ZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 				break
 			}
 
-			for runLength > 0 {
-				runLength--
-				dst[dstIdx] = 0
-				dstIdx++
-			}
+			clear(dst[dstIdx : dstIdx+runLength])
+			dstIdx += runLength
+			runLength = 0
+			continue
 		}
 
 		// Regular data processing
 		if src[srcIdx] != 0xFF {
 			startIdx := srcIdx
+			const mask02 = uint64(0x0202020202020202)
+			const mask01 = uint64(0x0101010101010101)
+			const mask80 = uint64(0x8080808080808080)
 
-			for srcIdx+4 <= srcEnd && dstIdx+4 <= dstEnd {
-				word := binary.LittleEndian.Uint32(src[srcIdx:])
+			for srcIdx+8 <= srcEnd && dstIdx+8 <= dstEnd {
+				word := binary.LittleEndian.Uint64(src[srcIdx:])
 				// Detect bytes below 2 or equal to 0xFF before lane-wise subtraction.
-				invalid := (((word - 0x02020202) & ^word) |
-					((^word - 0x01010101) & word)) & 0x80808080
+				invalid := (((word - mask02) & ^word) |
+					((^word - mask01) & word)) & mask80
 
 				if invalid != 0 {
 					break
 				}
 
-				binary.LittleEndian.PutUint32(dst[dstIdx:], word-0x01010101)
-				srcIdx += 4
-				dstIdx += 4
+				binary.LittleEndian.PutUint64(dst[dstIdx:], word-mask01)
+				srcIdx += 8
+				dstIdx += 8
 			}
 
 			if srcIdx != startIdx {

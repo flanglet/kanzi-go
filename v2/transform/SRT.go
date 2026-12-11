@@ -16,7 +16,6 @@ limitations under the License.
 package transform
 
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -72,32 +71,32 @@ func (this *SRT) Forward(src, dst []byte) (uint, uint, error) {
 
 	// Count frequencies separately from finding the initial move-to-front order.
 	internal.ComputeHistogram(src, freqs[:], true, false)
-	first := [256]int{}
-	n := 0
-	for c, freq := range freqs {
+	uniqueCount := 0
+
+	for _, freq := range freqs {
 		if uint64(freq) >= 1<<35 {
 			return 0, 0, errors.New("SRT forward transform failed: frequency exceeds five bytes")
 		}
 
-		if freq == 0 {
-			continue
+		if freq != 0 {
+			uniqueCount++
 		}
-
-		pos := bytes.IndexByte(src, byte(c))
-		first[c] = pos
-		j := n
-
-		for j > 0 && first[r2s[j-1]] > pos {
-			r2s[j] = r2s[j-1]
-			j--
-		}
-
-		r2s[j] = byte(c)
-		n++
 	}
 
-	for i, c := range r2s[:n] {
-		s2r[c] = byte(i)
+	seen := [256]bool{}
+	n := 0
+
+	for _, c := range src {
+		if !seen[c] {
+			seen[c] = true
+			r2s[n] = c
+			s2r[c] = byte(n)
+			n++
+
+			if n == uniqueCount {
+				break
+			}
+		}
 	}
 
 	// init arrays
