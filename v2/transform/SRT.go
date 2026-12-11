@@ -29,6 +29,17 @@ const (
 	_SRT_MAX_HEADER_SIZE = 5 * 256
 )
 
+var (
+	srtKeepMask = [8]uint64{
+		0xFFFFFFFFFFFFFF00, 0xFFFFFFFFFFFF0000, 0xFFFFFFFFFF000000, 0xFFFFFFFF00000000,
+		0xFFFFFF0000000000, 0xFFFF000000000000, 0xFF00000000000000, 0x0000000000000000,
+	}
+	srtShiftMask = [8]uint64{
+		0x0000000000000000, 0x00000000000000FF, 0x000000000000FFFF, 0x0000000000FFFFFF,
+		0x00000000FFFFFFFF, 0x000000FFFFFFFFFF, 0x0000FFFFFFFFFFFF, 0x00FFFFFFFFFFFFFF,
+	}
+)
+
 // SRT Sorted Ranks Transform
 // Sorted Ranks Transform is typically used after a BWT to reduce the variance
 // of the data prior to entropy coding.
@@ -300,7 +311,8 @@ func (this *SRT) Inverse(src, dst []byte) (uint, uint, error) {
 	}
 
 	// decoding
-	c := r2s[0]
+	r07 := binary.LittleEndian.Uint64(r2s[:8])
+	c := byte(r07)
 
 	for i := 0; i < dataLength; {
 		pos := buckets[c]
@@ -340,13 +352,29 @@ func (this *SRT) Inverse(src, dst []byte) (uint, uint, error) {
 			}
 
 			buckets[c]++
-			copy(r2s[:r], r2s[1:int(r)+1])
-			r2s[r] = c
-			c = r2s[0]
+
+			if r < 8 {
+				r07 = (r07 & srtKeepMask[r]) | ((r07 >> 8) & srtShiftMask[r]) | (uint64(c) << (r << 3))
+			} else {
+				r07 = (r07 >> 8) | (uint64(r2s[8]) << 56)
+
+				if r > 8 {
+					copy(r2s[8:r], r2s[9:int(r)+1])
+				}
+
+				r2s[r] = c
+			}
+
+			c = byte(r07)
 		} else if nbSymbols > 1 {
 			nbSymbols--
-			copy(r2s[:nbSymbols], r2s[1:nbSymbols+1])
-			c = r2s[0]
+			r07 = (r07 >> 8) | (uint64(r2s[8]) << 56)
+
+			if nbSymbols > 8 {
+				copy(r2s[8:nbSymbols], r2s[9:nbSymbols+1])
+			}
+
+			c = byte(r07)
 		}
 	}
 
