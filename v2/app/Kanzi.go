@@ -42,7 +42,7 @@ const (
 	//_ARG_IDX_FROM      = 10
 	//_ARG_IDX_TO        = 11
 	_ARG_IDX_PROFILE = 14
-	_KANZI_VERSION   = "2.6.0"
+	_KANZI_VERSION   = "2.7.0-beta"
 	_APP_HEADER      = "Kanzi " + _KANZI_VERSION + " (c) Frederic Langlet"
 	_APP_SUB_HEADER  = "Fast lossless data compressor."
 	_APP_USAGE       = "Usage: Kanzi [-c|-d|-y] [flags and files in any order]"
@@ -248,7 +248,7 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 		// Extract verbosity, output and mode first
 		if arg == "-c" || arg == _ARG_COMPRESS {
 			if mode != "" {
-				fmt.Printf("Only one mode can be provided (already got '%s')\n", mode)
+				fmt.Fprintf(os.Stderr, "Only one mode can be provided (already got '%s')\n", mode)
 				return kanzi.ERR_INVALID_PARAM
 			}
 
@@ -258,7 +258,7 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 
 		if arg == "-d" || arg == _ARG_DECOMPRESS {
 			if mode != "" {
-				fmt.Printf("Only one mode can be provided (already got '%s')\n", mode)
+				fmt.Fprintf(os.Stderr, "Only one mode can be provided (already got '%s')\n", mode)
 				return kanzi.ERR_INVALID_PARAM
 			}
 
@@ -268,7 +268,7 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 
 		if arg == "-y" || arg == _ARG_INFO {
 			if mode != "" {
-				fmt.Printf("Only one mode can be provided (already got '%s')\n", mode)
+				fmt.Fprintf(os.Stderr, "Only one mode can be provided (already got '%s')\n", mode)
 				return kanzi.ERR_INVALID_PARAM
 			}
 
@@ -301,21 +301,13 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 				}
 			}
 		} else if ctx == _ARG_IDX_OUTPUT || strings.HasPrefix(arg, _ARG_OUTPUT) {
-			if ctx == _ARG_IDX_OUTPUT {
-				outputName = arg
-			} else {
-				outputName = strings.TrimPrefix(arg, _ARG_OUTPUT)
+			if outputName == "" {
+				outputName = strings.TrimSpace(strings.TrimPrefix(arg, _ARG_OUTPUT))
 			}
-
-			outputName = strings.TrimSpace(outputName)
 		} else if ctx == _ARG_IDX_INPUT || strings.HasPrefix(arg, _ARG_INPUT) {
-			if ctx == _ARG_IDX_INPUT {
-				inputName = arg
-			} else {
-				inputName = strings.TrimPrefix(arg, _ARG_INPUT)
+			if inputName == "" {
+				inputName = strings.TrimSpace(strings.TrimPrefix(arg, _ARG_INPUT))
 			}
-
-			inputName = strings.TrimSpace(inputName)
 		} else if arg == "-h" || arg == "--help" {
 			showHelp = true
 		}
@@ -329,7 +321,9 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 	}
 
 	// Overwrite verbosity if the output goes to stdout
-	if (len(inputName) == 0 && len(outputName) == 0) || strings.EqualFold(outputName, "STDOUT") == true {
+	if (outputName == "" && (inputName == "" || strings.EqualFold(inputName, "STDIN"))) ||
+		(mode != "y" && (strings.EqualFold(outputName, "STDOUT") ||
+			(os.PathSeparator == '/' && outputName == "/dev/stdout"))) {
 		verbose = 0
 	}
 
@@ -480,7 +474,7 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 			if ctx == _ARG_IDX_OUTPUT {
 				name = arg
 			} else {
-				name = strings.TrimPrefix(arg, _ARG_OUTPUT)
+				name = strings.TrimSpace(strings.TrimPrefix(arg, _ARG_OUTPUT))
 			}
 
 			if mode == "y" {
@@ -505,7 +499,7 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 			if ctx == _ARG_IDX_INPUT {
 				name = arg
 			} else {
-				name = strings.TrimPrefix(arg, _ARG_INPUT)
+				name = strings.TrimSpace(strings.TrimPrefix(arg, _ARG_INPUT))
 			}
 
 			if inputName != "" {
@@ -723,14 +717,14 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 					scale = 1024 * 1024 * 1024
 				}
 
-				var err error
+				size, err := strconv.ParseInt(strBlockSize, 10, 32)
 
-				if blockSize, err = strconv.Atoi(strBlockSize); err != nil || blockSize <= 0 {
+				if err != nil || size <= 0 || size > (1<<31-1)/int64(scale) {
 					fmt.Println(fmt.Sprintf(warningInvalidOpt, "block size", strBlockSize))
 					return kanzi.ERR_BLOCK_SIZE
 				}
 
-				blockSize = scale * blockSize
+				blockSize = scale * int(size)
 			}
 
 			ctx = -1
@@ -985,26 +979,26 @@ func printHelp(mode string, verbose int, showHeader bool) {
 		log.Println("   -l, --level=<compression>", true)
 		log.Println("        Set the compression level [0..9]", true)
 		log.Println("        Providing this option forces entropy and transform.", true)
-		log.Println("        Defaults to level 3 if not provided.", true)
-		log.Println("        0=NONE&NONE (store)\n", true)
-		log.Println("        1=LZX&NONE", true)
-		log.Println("        2=DNA+LZ&HUFFMAN", true)
-		log.Println("        3=TEXT+UTF+PACK+MM+LZX&HUFFMAN", true)
-		log.Println("        4=TEXT+UTF+EXE+PACK+MM+ROLZ&NONE", true)
-		log.Println("        5=TEXT+UTF+BWT+RANK+ZRLT&ANS0", true)
-		log.Println("        6=TEXT+UTF+BWT+SRT+ZRLT&FPAQ", true)
-		log.Println("        7=LZP+TEXT+UTF+BWT+LZP&CM", true)
-		log.Println("        8=EXE+RLT+TEXT+UTF+DNA&TPAQ", true)
-		log.Println("        9=EXE+RLT+TEXT+UTF+DNA&TPAQX\n", true)
+		log.Println("        Defaults to level 3 if not provided.\n", true)
+		log.Println("        0 = NONE&NONE (store)", true)
+		log.Println("        1 = LZF&NONE", true)
+		log.Println("        2 = DNA+LZ&HUFFMAN", true)
+		log.Println("        3 = TEXT+UTF+PACK+MM+LZX&HUFFMAN", true)
+		log.Println("        4 = TEXT+UTF+EXE+PACK+MM+ROLZ&NONE", true)
+		log.Println("        5 = LZP+TEXT+UTF+BWT+FRZRLT&ANS0", true)
+		log.Println("        6 = LZP+TEXT+UTF+BWT+SRT+ZRLT&FPAQ", true)
+		log.Println("        7 = LZP+TEXT+UTF+BWT+LZP&CM", true)
+		log.Println("        8 = EXE+RLT+TEXT+UTF+DNA&TPAQ", true)
+		log.Println("        9 = EXE+RLT+TEXT+UTF+DNA&TPAQX\n", true)
 		log.Println("        Kanzi utilizes various algorithm combinations across different compression", true)
 		log.Println("        levels. While these levels are calibrated to improve compression monotonically", true)
 		log.Println("        this is not guaranteed. Certain data may respond better to specific algorithms", true)
 		log.Println("        meaning higher compression levels could occasionally yield lower compression ratios.\n", true)
 		log.Println("   -e, --entropy=<codec>", true)
-		log.Println("        Entropy codec [None|Huffman|Huffman0|Huffman1|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]\n", true)
+		log.Println("        Entropy codec [None|Huffman0|Huffman1|ANS0|ANS1|Range|FPAQ|TPAQ|TPAQX|CM]\n", true)
 		log.Println("   -t, --transform=<codec>", true)
-		log.Println("        Transform [None|BWT|BWTS|LZ|LZX|LZP|ROLZ|ROLZX|RLT|ZRLT]", true)
-		log.Println("                  [MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK]", true)
+		log.Println("        Transform [None|BWT|BWTS|LZ|LZX|LZF|LZP|LZPX|ROLZ|ROLZX|RLT|ZRLT]", true)
+		log.Println("                  [FRZRLT|MTFT|RANK|SRT|TEXT|MM|EXE|UTF|PACK|DNA]", true)
 		log.Println("        EG: BWT+RANK or BWTS+MTFT\n", true)
 		log.Println("   -x, -x32, -x64, --checksum=<size>", true)
 		log.Println("        Enable block checksum (32 or 64 bits).", true)
@@ -1066,15 +1060,21 @@ func printHelp(mode string, verbose int, showHeader bool) {
 		log.Println("      removes redundancy in the data.\n", true)
 		log.Println("  LZX: Lempel Ziv Extra. Same as above with a bigger hash table and more", true)
 		log.Println("       match searches.\n", true)
+		log.Println("  LZF: Lempel Ziv Fast. Greedy matching with one repeat distance, sparse", true)
+		log.Println("       hash updates and a minimum reference distance of eight bytes.\n", true)
 		log.Println("  LZP: Lempel Ziv Prediction can be described as an LZ implementation with only", true)
 		log.Println("       one possible match (no offset is emitted).\n", true)
+		log.Println("  LZPX: Lempel Ziv Prediction Extra. An LZP implementation using absent bytes to", true)
+		log.Println("        encode match lengths.\n", true)
 		log.Println("  RLT: Run Length Transform is a simple transform that replaces runs of similar", true)
 		log.Println("       symbols with a compact representation.\n", true)
 		log.Println("  ZRLT: Zero Run Length Transform. Similar to RLT but only processes runs of 0.", true)
 		log.Println("        Usually used post BWT.\n", true)
+		log.Println("  FRZRLT: Fused Rank Zero Length Transform. Combines rank promotion and ZRLT", true)
+		log.Println("          in a single pass. Usually used post BWT.\n", true)
 		log.Println("  MTFT: Move-To-Front Transform is a transform that reduces entropy by assigning", true)
 		log.Println("        shorter symbols to recent data (like a LRU cache). Usually used post BWT.\n", true)
-		log.Println("  RANK: Rank Transform is a transform that that reduces entropy by assigning shorter", true)
+		log.Println("  RANK: Rank Transform is a transform that reduces entropy by assigning shorter", true)
 		log.Println("        symbols based on symbol frequency ranks. Usually used post BWT.\n", true)
 		log.Println("  EXE: a transform that reduces the entropy of executable files (X86 & ARM64)", true)
 		log.Println("       by replacing relative jump addresses with absolute ones.\n", true)
@@ -1083,7 +1083,7 @@ func printHelp(mode string, verbose int, showHeader bool) {
 		log.Println("  ROLZ: Reduced Offset Lempel Ziv is an implementation of LZ that replaces match offsets", true)
 		log.Println("        with indexes, creating a more compact output with slower decoding speeds.\n", true)
 		log.Println("  ROLZX: Extended ROLZ with more match searches and a more compact encoding.\n", true)
-		log.Println("  SRT: Sorted Rank Transform is a transform that that reduces entropy by assigning", true)
+		log.Println("  SRT: Sorted Rank Transform is a transform that reduces entropy by assigning", true)
 		log.Println("       shorter symbols based on symbol frequency ranks. Usually used post BWT.\n", true)
 		log.Println("  MM: Multimedia transform is a fast transform that removes redundancy in correlated", true)
 		log.Println("      channels in some multimedia files (EG. wav, pnm).\n", true)
@@ -1092,12 +1092,17 @@ func printHelp(mode string, verbose int, showHeader bool) {
 		log.Println("  DNA: same as PACK but triggered only when DNA data is detected.\n", true)
 		log.Println("", true)
 		log.Println("Entropy codecs\n", true)
-		log.Println("  Huffman: a fast implementation of canonical order-0 and order-1 Huffman. Both", true)
-		log.Println("           use code tables and multi-streams to improve performance.\n", true)
+		log.Println("  Huffman0: a fast order 0 implementation of canonical Huffman. Both", true)
+		log.Println("            encoder and decoder use code tables and multi-streams to", true)
+		log.Println("            improve performance. 'Huffman' is an accepted alias.\n", true)
+		log.Println("  Huffman1: an order 1 variant of canonical Huffman using 256 previous-byte", true)
+		log.Println("            context models.\n", true)
 		log.Println("  RANGE: a fast implementation of a static range codec.\n", true)
-		log.Println("  ANS: based on Range Asymmetric Numeral Systems by Jarek Duda (specifically", true)
-		log.Println("       an implementation by Fabian Giesen). Works in a similar fashion to the Range", true)
-		log.Println("       codec but uses only 1 state instead of 2, and encodes in reverse byte order.\n", true)
+		log.Println("  ANS0: order 0 entropy codec based on Range Asymmetric Numeral Systems", true)
+		log.Println("        by Jarek Duda (specifically an implementation by Fabian Giesen).", true)
+		log.Println("        Encodes bytes in reverse order using four interleaved ANS states.", true)
+		log.Println("        'ANS' is an accepted alias.\n", true)
+		log.Println("  ANS1: an order 1 variant of ANS0 using 256 previous-byte context models.\n", true)
 		log.Println("  FPAQ: a binary arithmetic codec based on FPAQ1 by Matt Mahoney. Uses a simple", true)
 		log.Println("        adaptive order 0 predictor based on frequencies.\n", true)
 		log.Println("  CM: a binary arithmetic codec derived from BCM by Ilya Muravyov. Uses context", true)

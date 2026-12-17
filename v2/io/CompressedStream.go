@@ -40,7 +40,7 @@ import (
 
 const (
 	_BITSTREAM_TYPE             = 0x4B414E5A // "KANZ"
-	_BITSTREAM_FORMAT_VERSION   = 7
+	_BITSTREAM_FORMAT_VERSION   = 8
 	_STREAM_DEFAULT_BUFFER_SIZE = 256 * 1024
 	_EXTRA_BUFFER_SIZE          = 512
 	_COPY_BLOCK_MASK            = 0x80
@@ -447,8 +447,13 @@ func createWriterWithCtx(obs kanzi.OutputBitStream, ctx map[string]any) (*Writer
 	this.jobs = int(tasks)
 	this.buffers = make([]blockBuffer, 2*this.jobs)
 
-	// Allocate first buffer and add padding for incompressible blocks
-	bufSize := max(this.blockSize+this.blockSize>>3, 256*1024)
+	// Allocate first buffer and add padding for incompressible blocks.
+	// If input size is known and smaller than blockSize, avoid over-allocating.
+	initSize := this.blockSize
+	if this.inputSize > 0 && this.inputSize < int64(this.blockSize) {
+		initSize = int(this.inputSize)
+	}
+	bufSize := max(initSize+initSize>>3, 256*1024)
 	this.buffers[0] = blockBuffer{Buf: make([]byte, bufSize)}
 	this.buffers[this.jobs] = blockBuffer{Buf: make([]byte, 0)}
 
@@ -604,6 +609,12 @@ func (this *Writer) Write(block []byte) (int, error) {
 		if lenChunk > 0 {
 			// Process a chunk of in-buffer data. No access to bitstream required
 			bufID := this.available / this.blockSize
+			if bufOff+lenChunk > len(this.buffers[bufID].Buf) {
+				bufSize := max(this.blockSize+this.blockSize>>3, 256*1024)
+				newBuf := make([]byte, bufSize)
+				copy(newBuf, this.buffers[bufID].Buf[:bufOff])
+				this.buffers[bufID].Buf = newBuf
+			}
 			copy(this.buffers[bufID].Buf[bufOff:], block[off:off+lenChunk])
 			bufOff += lenChunk
 			off += lenChunk
@@ -943,7 +954,8 @@ func (this *encodingTask) encode(res *encodingTaskResult) {
 
 	// Create a bitstream local to the task
 	bufStream := internal.NewStagedBuffer(data)
-	obs, _ := bitstream.NewDefaultOutputBitStream(bufStream, 16384)
+	obsBufSize := min(uint(16384), max(uint(1024), (uint(postTransformLength)+64+7)&^uint(7)))
+	obs, _ := bitstream.NewDefaultOutputBitStream(bufStream, obsBufSize)
 	skipFlags := t.SkipFlags()
 	headerSkipFlags := skipFlags
 
@@ -1060,7 +1072,7 @@ func (this *encodingTask) encode(res *encodingTaskResult) {
 
 		if rawPayloadBytes < entropyPayloadBytes {
 			copyStream := internal.NewStagedBuffer(data)
-			copyObs, _ := bitstream.NewDefaultOutputBitStream(copyStream, 16384)
+			copyObs, _ := bitstream.NewDefaultOutputBitStream(copyStream, obsBufSize)
 			copyMode := mode | byte(_COPY_BLOCK_MASK) | byte(_TRANSFORMS_MASK)
 			copyObs.WriteBits(uint64(copyMode), 8)
 
@@ -1831,7 +1843,12 @@ func (this *Reader) processBlock() (int64, error) {
 		return 0, nil
 	}
 
+	// Cap per-block decode buffer sizing to outputSize when known and smaller than
+	// blockSize to avoid over-allocating on small streams.
 	blkSize := this.blockSize
+	if this.outputSize > 0 && this.outputSize < int64(this.blockSize) {
+		blkSize = int(this.outputSize)
+	}
 
 	// Add a padding area to manage any block temporarily expanded
 	if _EXTRA_BUFFER_SIZE >= (blkSize >> 4) {
@@ -1861,12 +1878,6 @@ func (this *Reader) processBlock() (int64, error) {
 		jobsPerTask = []uint{uint(this.jobs)}
 	}
 
-	bufSize := this.blockSize + _EXTRA_BUFFER_SIZE
-
-	if bufSize < this.blockSize+(this.blockSize>>4) {
-		bufSize = this.blockSize + (this.blockSize >> 4)
-	}
-
 	for {
 		results := make([]decodingTaskResult, nbTasks)
 		wg := sync.WaitGroup{}
@@ -1875,10 +1886,6 @@ func (this *Reader) processBlock() (int64, error) {
 
 		// Invoke as many go routines as required
 		for taskID := 0; taskID < nbTasks; taskID++ {
-			if len(this.buffers[taskID].Buf) < int(bufSize) {
-				this.buffers[taskID].Buf = make([]byte, bufSize)
-			}
-
 			copyCtx := make(map[string]any)
 
 			for k, v := range this.ctx {
@@ -2241,7 +2248,8 @@ func (this *decodingTask) decode(res *decodingTaskResult) {
 	// All the code below is concurrent
 	// Create a bitstream local to the task
 	bufStream := internal.NewBufferStream(data[0:r])
-	ibs, _ := bitstream.NewDefaultInputBitStream(bufStream, 16384)
+	ibsBufSize := min(uint(16384), max(uint(1024), (uint(r)+7)&^uint(7)))
+	ibs, _ := bitstream.NewDefaultInputBitStream(bufStream, ibsBufSize)
 
 	if blockHeader == nil {
 		var err *IOError

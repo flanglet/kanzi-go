@@ -170,7 +170,8 @@ func NewBlockCompressor(argsMap map[string]any) (*BlockCompressor, error) {
 		return nil, fmt.Errorf("'%s' is a reserved name", this.outputName)
 	}
 
-	if len(this.outputName) == 0 && strings.EqualFold(this.inputName, _COMP_STDIN) {
+	if (len(this.outputName) == 0 && strings.EqualFold(this.inputName, _COMP_STDIN)) ||
+		(os.PathSeparator == '/' && this.outputName == "/dev/stdout") {
 		this.outputName = _COMP_STDOUT
 	}
 
@@ -680,7 +681,7 @@ func getTransformAndCodec(level int) string {
 		return "NONE&NONE"
 
 	case 1:
-		return "LZX&NONE"
+		return "LZF&NONE"
 
 	case 2:
 		return "DNA+LZ&HUFFMAN"
@@ -692,10 +693,10 @@ func getTransformAndCodec(level int) string {
 		return "TEXT+UTF+EXE+PACK+MM+ROLZ&NONE"
 
 	case 5:
-		return "TEXT+UTF+BWT+RANK+ZRLT&ANS0"
+		return "LZP+TEXT+UTF+BWT+FRZRLT&ANS0"
 
 	case 6:
-		return "TEXT+UTF+BWT+SRT+ZRLT&FPAQ"
+		return "LZP+TEXT+UTF+BWT+SRT+ZRLT&FPAQ"
 
 	case 7:
 		return "LZP+TEXT+UTF+BWT+LZP&CM"
