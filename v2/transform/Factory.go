@@ -184,6 +184,7 @@ func newToken(ctx *map[string]any, functionType uint64) (kanzi.ByteTransform, er
 		return NewFSDCodecWithCtx(ctx)
 
 	case PACK_TYPE:
+		(*ctx)["packOnlyDNA"] = false
 		return NewAliasCodecWithCtx(ctx)
 
 	case DNA_TYPE:
