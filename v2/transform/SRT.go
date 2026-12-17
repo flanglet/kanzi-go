@@ -30,6 +30,14 @@ const (
 )
 
 var (
+	srtFwdKeepMask = [8]uint64{
+		0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFF0000, 0xFFFFFFFFFF000000, 0xFFFFFFFF00000000,
+		0xFFFFFF0000000000, 0xFFFF000000000000, 0xFF00000000000000, 0x0000000000000000,
+	}
+	srtFwdShiftMask = [8]uint64{
+		0x0000000000000000, 0x000000000000FF00, 0x0000000000FFFF00, 0x00000000FFFFFF00,
+		0x000000FFFFFFFF00, 0x0000FFFFFFFFFF00, 0x00FFFFFFFFFFFF00, 0xFFFFFFFFFFFFFF00,
+	}
 	srtKeepMask = [8]uint64{
 		0xFFFFFFFFFFFFFF00, 0xFFFFFFFFFFFF0000, 0xFFFFFFFFFF000000, 0xFFFFFFFF00000000,
 		0xFFFFFF0000000000, 0xFFFF000000000000, 0xFF00000000000000, 0x0000000000000000,
@@ -124,28 +132,41 @@ func (this *SRT) Forward(src, dst []byte) (uint, uint, error) {
 	headerSize := this.encodeHeader(freqs[:], dst)
 	dst = dst[headerSize:]
 
+	// Keep r2s[0..7] in a register; s2r is only maintained for ranks >= 8.
+	r07 := binary.LittleEndian.Uint64(r2s[:8])
+
 	// encoding
 	for i := 0; i < count; {
 		c := src[i]
-		r := s2r[c]
 		p := buckets[c]
-		dst[p] = r
-		p++
 
-		if r > 0 {
-			for {
-				t := r2s[r-1]
-				r2s[r], s2r[t] = t, r
+		if c == byte(r07) {
+			dst[p] = 0
+			p++
+		} else {
+			x := r07 ^ (uint64(c) * 0x0101010101010101)
+			m := (x - 0x0101010101010101) & ^x & 0x8080808080808080
 
-				if r == 1 {
-					break
+			if m != 0 {
+				r := bits.TrailingZeros64(m) >> 3
+				dst[p] = byte(r)
+				p++
+				r07 = (r07 & srtFwdKeepMask[r]) | ((r07 << 8) & srtFwdShiftMask[r]) | uint64(c)
+			} else {
+				r := int(s2r[c])
+				dst[p] = byte(r)
+				p++
+				evicted := byte(r07 >> 56)
+				r07 = (r07 << 8) | uint64(c)
+
+				for k := r; k > 8; k-- {
+					t := r2s[k-1]
+					r2s[k], s2r[t] = t, byte(k)
 				}
 
-				r--
+				r2s[8] = evicted
+				s2r[evicted] = 8
 			}
-
-			r2s[0] = c
-			s2r[c] = 0
 		}
 
 		i++

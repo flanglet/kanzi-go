@@ -16,12 +16,14 @@ limitations under the License.
 package entropy
 
 import (
+	"encoding/binary"
 	"errors"
+	"math/bits"
 
 	kanzi "github.com/flanglet/kanzi-go/v2"
 )
 
-var _EXPG_VALUES = [2][256]uint{
+var _EXPG_VALUES = [2][256]uint16{
 	// Unsigned
 	{
 		513, 1538, 1539, 2564, 2565, 2566, 2567, 3592, 3593, 3594, 3595, 3596, 3597, 3598, 3599, 4624,
@@ -65,7 +67,7 @@ var _EXPG_VALUES = [2][256]uint{
 // ExpGolombEncoder Exponential Golomb Entropy Encoder
 type ExpGolombEncoder struct {
 	signed    bool
-	cache     []uint
+	cache     []uint16
 	bitstream kanzi.OutputBitStream
 }
 
@@ -102,12 +104,7 @@ func (this *ExpGolombEncoder) Dispose() {
 
 // EncodeByte encodes the given value into the bitstream
 func (this *ExpGolombEncoder) EncodeByte(val byte) {
-	if val == 0 {
-		this.bitstream.WriteBit(1)
-		return
-	}
-
-	emit := this.cache[val]
+	emit := uint(this.cache[val])
 	this.bitstream.WriteBits(uint64(emit&0x1FF), emit>>9)
 }
 
@@ -119,8 +116,36 @@ func (this *ExpGolombEncoder) BitStream() kanzi.OutputBitStream {
 // Write encodes the data provided into the bitstream. Return the number of byte
 // written to the bitstream
 func (this *ExpGolombEncoder) Write(block []byte) (int, error) {
-	for i := range block {
-		this.EncodeByte(block[i])
+	cache := this.cache
+	var outBuf [4096]byte
+	outIdx := uint(0)
+	bitBuf := uint64(0)
+	bitCount := uint(0)
+
+	for _, v := range block {
+		emit := uint(cache[v])
+		n := emit >> 9
+		bitBuf = (bitBuf << n) | uint64(emit&0x1FF)
+		bitCount += n
+
+		if bitCount >= 32 {
+			bitCount -= 32
+			binary.BigEndian.PutUint32(outBuf[outIdx:], uint32(bitBuf>>bitCount))
+			outIdx += 4
+
+			if outIdx == uint(len(outBuf)) {
+				this.bitstream.WriteArray(outBuf[:], outIdx*8)
+				outIdx = 0
+			}
+		}
+	}
+
+	if outIdx > 0 {
+		this.bitstream.WriteArray(outBuf[:outIdx], outIdx*8)
+	}
+
+	if bitCount > 0 {
+		this.bitstream.WriteBits(bitBuf&((uint64(1)<<bitCount)-1), bitCount)
 	}
 
 	return len(block), nil
@@ -208,9 +233,150 @@ func (this *ExpGolombDecoder) BitStream() kanzi.InputBitStream {
 // Read decodes data from the bitstream and return it in the provided buffer.
 // Return the number of bytes read from the bitstream
 func (this *ExpGolombDecoder) Read(block []byte) (int, error) {
-	for i := range block {
+	nLen := len(block)
+	bitBuf := uint64(0)
+	avail := uint(0)
+	i := 0
+
+	if this.signed == true {
+		for i < nLen {
+			if avail < 16 {
+				if uint(nLen-i) < avail+32 {
+					break
+				}
+
+				bitBuf |= this.bitstream.ReadBits(32) << (32 - avail)
+				avail += 32
+			}
+
+			if int64(bitBuf) < 0 {
+				block[i] = 0
+				i++
+				bitBuf <<= 1
+				avail--
+			} else {
+				if (bitBuf >> 56) == 0 {
+					break
+				}
+
+				lz := uint(bits.LeadingZeros64(bitBuf))
+				total := 2*lz + 2
+				res := uint(bitBuf>>(64-total)) & ((1 << (lz + 1)) - 1)
+				value := (res >> 1) + ((1 << lz) - 1)
+				sgn := res & 1
+				block[i] = byte((value ^ (0 - sgn)) + sgn)
+				i++
+				bitBuf <<= total
+				avail -= total
+			}
+		}
+	} else {
+		for i < nLen {
+			if avail < 17 {
+				if uint(nLen-i) < avail+32 {
+					break
+				}
+
+				bitBuf |= this.bitstream.ReadBits(32) << (32 - avail)
+				avail += 32
+			}
+
+			if int64(bitBuf) < 0 {
+				block[i] = 0
+				i++
+				bitBuf <<= 1
+				avail--
+			} else {
+				if (bitBuf >> 55) == 0 {
+					break
+				}
+
+				lz := uint(bits.LeadingZeros64(bitBuf))
+				total := 2*lz + 1
+				suffix := uint(bitBuf>>(64-total)) & ((1 << lz) - 1)
+				block[i] = byte(((1 << lz) - 1) + suffix)
+				i++
+				bitBuf <<= total
+				avail -= total
+			}
+		}
+	}
+
+	// Drain any buffered bits before falling back to DecodeByte()
+	maxLog2 := uint(8)
+	sgnBit := uint(0)
+
+	if this.signed == true {
+		maxLog2 = 7
+		sgnBit = 1
+	}
+
+	for i < nLen && avail > 0 {
+		bit := bitBuf >> 63
+		bitBuf <<= 1
+		avail--
+
+		if bit != 0 {
+			block[i] = 0
+			i++
+			continue
+		}
+
+		log2 := uint(1)
+
+		for {
+			var b uint64
+
+			if avail > 0 {
+				b = bitBuf >> 63
+				bitBuf <<= 1
+				avail--
+			} else {
+				b = uint64(this.bitstream.ReadBit())
+			}
+
+			if b != 0 {
+				break
+			}
+
+			log2++
+		}
+
+		if log2 > maxLog2 {
+			log2 = maxLog2
+		}
+
+		base := (uint(1) << log2) - 1
+		n := log2 + sgnBit
+		var res uint
+
+		if avail >= n {
+			res = uint(bitBuf >> (64 - n))
+			bitBuf <<= n
+			avail -= n
+		} else if avail > 0 {
+			rem := n - avail
+			res = (uint(bitBuf>>(64-avail)) << rem) | uint(this.bitstream.ReadBits(rem))
+			bitBuf = 0
+			avail = 0
+		} else {
+			res = uint(this.bitstream.ReadBits(n))
+		}
+
+		if this.signed == true {
+			value := (res >> 1) + base
+			sgn := res & 1
+			block[i] = byte((value ^ (0 - sgn)) + sgn)
+		} else {
+			block[i] = byte(base + res)
+		}
+
+		i++
+	}
+
+	for ; i < nLen; i++ {
 		block[i] = this.DecodeByte()
 	}
 
-	return len(block), nil
+	return nLen, nil
 }
