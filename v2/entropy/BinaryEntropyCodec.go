@@ -323,12 +323,29 @@ func (this *BinaryEntropyDecoder) Read(block []byte) (int, error) {
 			return startChunk, errors.New("Binary entropy codec: Invalid bitstream")
 		}
 
-		this.buffer = growBinaryEntropyBuffer(this.buffer, int(szBytes))
-
 		this.current = this.bitstream.ReadBits(56)
 
-		if szBytes != 0 {
-			this.bitstream.ReadArray(this.buffer, uint(8*szBytes))
+		if int(szBytes) <= len(this.buffer) {
+			if szBytes != 0 {
+				this.bitstream.ReadArray(this.buffer, uint(8*szBytes))
+			}
+		} else {
+			// Read incrementally so a bogus szBytes in a truncated stream cannot
+			// trigger a huge upfront allocation before hitting EOF.
+			offset := 0
+			target := int(szBytes)
+
+			for offset < target {
+				step := max(len(this.buffer), 65536)
+				toRead := min(target-offset, step)
+
+				if offset+toRead > len(this.buffer) {
+					this.buffer = growBinaryEntropyBuffer(this.buffer, offset+toRead)
+				}
+
+				this.bitstream.ReadArray(this.buffer[offset:], uint(8*toRead))
+				offset += toRead
+			}
 		}
 
 		this.bufLimit = int(szBytes)
