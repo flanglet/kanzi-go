@@ -30,28 +30,33 @@ const (
 	// CR Carriage Return symbol
 	CR = byte(0x0D)
 
-	_TC_THRESHOLD1      = 128
-	_TC_THRESHOLD2      = _TC_THRESHOLD1 * _TC_THRESHOLD1
-	_TC_THRESHOLD3      = 64
-	_TC_THRESHOLD4      = _TC_THRESHOLD3 * 128
-	_TC_V7_INDEX_BASE2  = 63
-	_TC_V7_INDEX_BASE3  = 8255
-	_TC_MAX_DICT_SIZE   = 1 << 19 // must be less than 1<<24
-	_TC_MAX_WORD_LENGTH = 31      // must be less than 128
-	_TC_LOG_HASHES_SIZE = 13      // 32 KB
-	_TC_MIN_BLOCK_SIZE  = 1024
-	_TC_MAX_BLOCK_SIZE  = 1 << 30    // 1 GB
-	_TC_ESCAPE_TOKEN1   = byte(0x0F) // dictionary word preceded by space symbol
-	_TC_ESCAPE_TOKEN2   = byte(0x0E) // toggle upper/lower case of first word char
-	_TC_MASK_FLIP_CASE  = 0x80
-	_TC_MASK_NOT_TEXT   = 0x80
-	_TC_MASK_CRLF       = 0x40
-	_TC_MASK_XML_HTML   = 0x20
-	_TC_MASK_TEXT_CODEC = 0x10
-	_TC_MASK_DT         = 0x0F
-	_TC_MASK_LENGTH     = 0x0007FFFF         // 19 bits
-	_TC_HASH1           = int32(2146121005)  // 0x7FEB352D
-	_TC_HASH2           = int32(-2073254261) // 0x846CA68B
+	_TC_THRESHOLD1          = 128
+	_TC_THRESHOLD2          = _TC_THRESHOLD1 * _TC_THRESHOLD1
+	_TC_THRESHOLD3          = 64
+	_TC_THRESHOLD4          = _TC_THRESHOLD3 * 128
+	_TC_V7_INDEX_THRESHOLD2 = 63
+	_TC_V7_INDEX_THRESHOLD3 = 8255
+	_TC_V8_INDEX_THRESHOLD3 = 14399
+	_TC_MAX_DICT_SIZE       = 1 << 19 // must be less than 1<<24
+	_TC_MAX_WORD_LENGTH     = 31      // must be less than 128
+	_TC_LOG_HASHES_SIZE     = 13      // 32 KB
+	_TC_MIN_BLOCK_SIZE      = 1024
+	_TC_MAX_BLOCK_SIZE      = 1 << 30    // 1 GB
+	_TC_ESCAPE_TOKEN1       = byte(0x0F) // dictionary word preceded by space symbol
+	_TC_ESCAPE_TOKEN2       = byte(0x0E) // toggle upper/lower case of first word char
+	_TC_ESCAPE_2B_TOKEN1    = byte(0x1F)
+	_TC_ESCAPE_2B_TOKEN2    = byte(0x1E)
+	_TC_ESCAPE_3B_TOKEN1    = byte(0x1D)
+	_TC_ESCAPE_3B_TOKEN2    = byte(0x1C)
+	_TC_MASK_FLIP_CASE      = 0x80
+	_TC_MASK_NOT_TEXT        = 0x80
+	_TC_MASK_CRLF            = 0x40
+	_TC_MASK_ELIDE_LIT_SPACE = 0x20
+	_TC_MASK_TEXT_CODEC      = 0x10
+	_TC_MASK_DT              = 0x0F
+	_TC_MASK_LENGTH         = 0x0007FFFF         // 19 bits
+	_TC_HASH1               = int32(2146121005)  // 0x7FEB352D
+	_TC_HASH2               = int32(-2073254261) // 0x846CA68B
 )
 
 type dictEntry struct {
@@ -72,11 +77,12 @@ type TextCodec struct {
 type textCodec1 struct {
 	dictMap        []*dictEntry
 	dictList       []dictEntry
-	stats1         [256][256]int
+	stats1         *[256][256]int
 	staticDictSize int
 	dictSize       int
 	logHashSize    uint
 	hashMask       int32
+	bsVersion      uint
 	isCRLF         bool // EOL = CR+LF ?
 	ctx            *map[string]any
 }
@@ -84,7 +90,7 @@ type textCodec1 struct {
 type textCodec2 struct {
 	dictMap        []*dictEntry
 	dictList       []dictEntry
-	stats1         [256][256]int
+	stats1         *[256][256]int
 	staticDictSize int
 	dictSize       int
 	logHashSize    uint
@@ -98,6 +104,7 @@ var (
 	_TC_STATIC_DICTIONARY = [1024]dictEntry{}
 	_TC_STATIC_DICT_WORDS = createDictionary(_TC_DICT_EN_1024, _TC_STATIC_DICTIONARY[:], 1024, 0)
 	_TC_DELIMITER_CHARS   = initDelimiterChars()
+	_TC_ESCAPES           = [6]byte{_TC_ESCAPE_TOKEN2, _TC_ESCAPE_TOKEN1, _TC_ESCAPE_3B_TOKEN2, _TC_ESCAPE_3B_TOKEN1, _TC_ESCAPE_2B_TOKEN2, _TC_ESCAPE_2B_TOKEN1}
 
 	// Default dictionary
 	// 1024 of the most common English words with at least 2 chars.
@@ -191,41 +198,15 @@ var (
 
 // Analyze the block and return an 8-bit status (see MASK flags constants)
 // The goal is to detect text data amenable to pre-processing.
-func computeTextStats(block []byte, freqs0 []int, freqs1 *[256][256]int, strict bool) byte {
+func computeTextStats(block []byte, freqs0 []int, freqs1 **[256][256]int, strict bool) byte {
 	if strict == false && internal.GetMagicType(block) != internal.NO_MAGIC {
 		// This is going to fail if the block is not the first of the file.
 		// But this is a cheap test, good enough for fast mode.
 		return _TC_MASK_NOT_TEXT
 	}
 
-	clear((*freqs1)[:])
 	count := len(block)
-	end4 := count & -4
-	prv := byte(0)
-
-	// Unroll loop
-	for i := 0; i < end4; i += 4 {
-		cur0 := block[i]
-		cur1 := block[i+1]
-		cur2 := block[i+2]
-		cur3 := block[i+3]
-		freqs0[cur0]++
-		freqs0[cur1]++
-		freqs0[cur2]++
-		freqs0[cur3]++
-		(*freqs1)[prv][cur0]++
-		(*freqs1)[cur0][cur1]++
-		(*freqs1)[cur1][cur2]++
-		(*freqs1)[cur2][cur3]++
-		prv = cur3
-	}
-
-	for i := end4; i < count; i++ {
-		cur := block[i]
-		freqs0[cur]++
-		(*freqs1)[prv][cur]++
-		prv = cur
-	}
+	internal.ComputeHistogram(block, freqs0, true, false)
 
 	// Reject simple alphabets before the text heuristic. Ignore line
 	// whitespace so wrapped DNA, Base64, and numeric data are detected too.
@@ -270,57 +251,47 @@ func computeTextStats(block []byte, freqs0 []int, freqs1 *[256][256]int, strict 
 		}
 	}
 
+	if notText {
+		if dt := internal.DetectSimpleType(count, freqs0); dt != internal.DT_UNDEFINED {
+			return _TC_MASK_NOT_TEXT | byte(dt)
+		}
+		sum := freqs0[0xC0] + freqs0[0xC1]
+		for i := 0xF5; i <= 0xFF; i++ {
+			sum += freqs0[i]
+		}
+		sum2 := 0
+		for i := 0x80; i <= 0xBF; i++ {
+			sum2 += freqs0[i]
+		}
+		if sum != 0 || sum2 < count/8 {
+			return _TC_MASK_NOT_TEXT
+		}
+		if *freqs1 == nil {
+			*freqs1 = new([256][256]int)
+		} else {
+			clear((**freqs1)[:])
+		}
+		prv := byte(0)
+		for _, cur := range block {
+			(**freqs1)[prv][cur]++
+			prv = cur
+		}
+		return detectTextType(freqs0, (**freqs1)[:], count)
+	}
 	res := byte(0)
-
-	if notText == true {
-		return res | detectTextType(freqs0, (*freqs1)[:], count)
-	}
-
-	if nbBinChars <= count-count/10 {
-		// Check if likely XML/HTML
-		// Another crude test: check that the frequencies of < and > are similar
-		// and 'high enough'. Also check it is worth to attempt replacing ampersand sequences.
-		// Getting this flag wrong results in a very small compression speed degradation.
-		f1 := freqs0['<']
-		f2 := freqs0['>']
-		f3 := (*freqs1)['&']['a'] + (*freqs1)['&']['g'] + (*freqs1)['&']['l'] + (*freqs1)['&']['q']
-		minFreq := (count - nbBinChars) >> 9
-
-		if minFreq < 2 {
-			minFreq = 2
-		}
-
-		if (f1 >= minFreq) && (f2 >= minFreq) && (f3 > 0) {
-			if f1 < f2 {
-				if f1 >= f2-f2/100 {
-					res |= _TC_MASK_XML_HTML
-				}
-			} else if f2 < f1 {
-				if f2 >= f1-f1/100 {
-					res |= _TC_MASK_XML_HTML
-				}
-			} else {
-				res |= _TC_MASK_XML_HTML
-			}
-		}
-	}
-
-	if (freqs0[CR] != 0) && (freqs0[CR] == freqs0[LF]) {
+	if freqs0[CR] != 0 && freqs0[CR] == freqs0[LF] && block[0] != LF && block[count-1] != CR {
 		isCRLF := true
-
-		for i := 0; i < 256; i++ {
-			if (i != int(LF)) && ((*freqs1)[CR][i] != 0) {
+		for i := 0; i < count-1; i++ {
+			if block[i] != CR {
+				continue
+			}
+			if block[i+1] != LF {
 				isCRLF = false
 				break
 			}
-
-			if (i != int(CR)) && ((*freqs1)[i][LF] != 0) {
-				isCRLF = false
-				break
-			}
+			i++
 		}
-
-		if isCRLF == true {
+		if isCRLF {
 			res |= _TC_MASK_CRLF
 		}
 	}
@@ -531,7 +502,7 @@ func isDelimiter(val byte) bool {
 // NewTextCodec creates a new instance of TextCodec
 func NewTextCodec() (*TextCodec, error) {
 	this := &TextCodec{}
-	this.bsVersion = 7
+	this.bsVersion = 8
 	return this, this.setEncodingType(1)
 }
 
@@ -540,7 +511,7 @@ func NewTextCodec() (*TextCodec, error) {
 func NewTextCodecWithCtx(ctx *map[string]any) (*TextCodec, error) {
 	this := &TextCodec{}
 	this.ctx = ctx
-	this.bsVersion = 7
+	this.bsVersion = 8
 
 	if ctx != nil {
 		if val, hasKey := (*ctx)["bsVersion"]; hasKey {
@@ -683,12 +654,14 @@ func newTextCodec1() (*textCodec1, error) {
 	this.dictList = make([]dictEntry, 0)
 	this.hashMask = int32(1<<this.logHashSize) - 1
 	this.staticDictSize = _TC_STATIC_DICT_WORDS
+	this.bsVersion = 8
 	return this, nil
 }
 
 func newTextCodec1WithCtx(ctx *map[string]any) (*textCodec1, error) {
 	this := &textCodec1{}
 	log := uint32(_TC_LOG_HASHES_SIZE)
+	version := uint(8)
 
 	if ctx != nil {
 		if val, hasKey := (*ctx)["blockSize"]; hasKey {
@@ -716,6 +689,15 @@ func newTextCodec1WithCtx(ctx *map[string]any) (*textCodec1, error) {
 				log++
 			}
 		}
+
+		if val, hasKey := (*ctx)["bsVersion"]; hasKey {
+			var ok bool
+			version, ok = val.(uint)
+
+			if ok == false {
+				return nil, errors.New("Text codec: invalid bitstream version type")
+			}
+		}
 	}
 
 	this.logHashSize = uint(log)
@@ -725,6 +707,7 @@ func newTextCodec1WithCtx(ctx *map[string]any) (*textCodec1, error) {
 	this.hashMask = int32(1<<this.logHashSize) - 1
 	this.staticDictSize = _TC_STATIC_DICT_WORDS
 	this.ctx = ctx
+	this.bsVersion = version
 	return this, nil
 }
 
@@ -738,7 +721,12 @@ func (this *textCodec1) reset(count int) {
 		log = max(log, 13)
 	}
 
-	this.dictSize = 1 << log
+	nbEscapes := 2
+	if this.bsVersion >= 8 {
+		nbEscapes = 6
+	}
+
+	this.dictSize = max(_TC_STATIC_DICT_WORDS+nbEscapes, 1<<log)
 
 	// Allocate lazily (only if text input detected)
 	if len(this.dictMap) < 1<<this.logHashSize {
@@ -755,9 +743,12 @@ func (this *textCodec1) reset(count int) {
 		copy(this.dictList, _TC_STATIC_DICTIONARY[0:size])
 
 		// Add special entries at end of static dictionary
-		this.dictList[_TC_STATIC_DICT_WORDS] = dictEntry{ptr: []byte{_TC_ESCAPE_TOKEN2}, hash: 0, data: int32((1 << 24) | (_TC_STATIC_DICT_WORDS))}
-		this.dictList[_TC_STATIC_DICT_WORDS+1] = dictEntry{ptr: []byte{_TC_ESCAPE_TOKEN1}, hash: 0, data: int32((1 << 24) | (_TC_STATIC_DICT_WORDS + 1))}
-		this.staticDictSize = _TC_STATIC_DICT_WORDS + 2
+		this.staticDictSize = _TC_STATIC_DICT_WORDS
+
+		for i := 0; i < nbEscapes; i++ {
+			this.dictList[this.staticDictSize] = dictEntry{ptr: _TC_ESCAPES[i : i+1], hash: 0, data: int32((1 << 24) | this.staticDictSize)}
+			this.staticDictSize++
+		}
 	}
 
 	// Update map
@@ -765,9 +756,9 @@ func (this *textCodec1) reset(count int) {
 		this.dictMap[this.dictList[i].hash&this.hashMask] = &this.dictList[i]
 	}
 
-	// Pre-allocate all dictionary entries
+	// Clear dynamic pointers so only populated slots are unmapped on reuse.
 	for i := this.staticDictSize; i < this.dictSize; i++ {
-		this.dictList[i] = dictEntry{ptr: nil, hash: 0, data: int32(i)}
+		this.dictList[i].ptr = nil
 	}
 }
 
@@ -887,13 +878,13 @@ func (this *textCodec1) Forward(src, dst []byte) (uint, uint, error) {
 					if ((length > 3) || (length == 3 && words < _TC_THRESHOLD2)) && (pe1 == nil) {
 						pe = &this.dictList[words]
 
-						if int(pe.data&_TC_MASK_LENGTH) >= this.staticDictSize {
-							// Reuse old entry
+						// Unmap only a populated slot.
+						if pe.ptr != nil {
 							this.dictMap[pe.hash&this.hashMask] = nil
-							pe.ptr = src[delimAnchor+1:]
-							pe.hash = h1
-							pe.data = (length << 24) | int32(words)
 						}
+						pe.ptr = src[delimAnchor+1:]
+						pe.hash = h1
+						pe.data = (length << 24) | int32(words)
 
 						// Update hash map
 						this.dictMap[h1&this.hashMask] = pe
@@ -918,14 +909,12 @@ func (this *textCodec1) Forward(src, dst []byte) (uint, uint, error) {
 						break
 					}
 
+					mask := 0
 					if pe == pe1 {
-						dst[dstIdx] = _TC_ESCAPE_TOKEN1
-					} else {
-						dst[dstIdx] = _TC_ESCAPE_TOKEN2
+						mask = 1
 					}
 
-					dstIdx++
-					dstIdx += emitWordIndex1(dst[dstIdx:dstIdx+3], int(pe.data&_TC_MASK_LENGTH))
+					dstIdx += this.emitWordIndex(dst[dstIdx:dstIdx+4], int(pe.data&_TC_MASK_LENGTH), mask)
 					emitAnchor = delimAnchor + 1 + int(pe.data>>24)
 				}
 			}
@@ -964,7 +953,12 @@ func (this *textCodec1) expandDictionary() bool {
 	}
 
 	for i := this.dictSize; i < newDictSize; i++ {
-		this.dictList[i] = dictEntry{ptr: nil, hash: 0, data: int32(i)}
+		this.dictList[i].ptr = nil
+	}
+
+	// Rebuild map in the same order after dictionary growth.
+	for i := 0; i < this.dictSize; i++ {
+		this.dictMap[this.dictList[i].hash&this.hashMask] = &this.dictList[i]
 	}
 
 	this.dictSize = newDictSize
@@ -981,32 +975,31 @@ func (this *textCodec1) emitSymbols(src, dst []byte) int {
 		}
 
 		switch cur {
-		case _TC_ESCAPE_TOKEN1:
-			fallthrough
-		case _TC_ESCAPE_TOKEN2:
-			// Emit special word
-			dst[dstIdx] = _TC_ESCAPE_TOKEN1
-			dstIdx++
-			var idx int
-			lenIdx := 2
-
-			if cur == _TC_ESCAPE_TOKEN1 {
-				idx = this.staticDictSize - 1
-			} else {
-				idx = this.staticDictSize - 2
-			}
-
-			if idx >= _TC_THRESHOLD2 {
-				lenIdx = 3
-			} else if idx < _TC_THRESHOLD1 {
-				lenIdx = 1
-			}
-
-			if dstIdx+lenIdx >= dstEnd {
+		case _TC_ESCAPE_TOKEN1, _TC_ESCAPE_TOKEN2:
+			if dstIdx+3 >= dstEnd {
 				return dstEnd + 1
 			}
 
-			dstIdx += emitWordIndex1(dst[dstIdx:dstIdx+lenIdx], idx)
+			// Emit special word
+			idx := _TC_STATIC_DICT_WORDS
+			if cur == _TC_ESCAPE_TOKEN1 {
+				idx = _TC_STATIC_DICT_WORDS + 1
+			}
+
+			dstIdx += this.emitWordIndex(dst[dstIdx:dstIdx+4], idx, 1)
+
+		case _TC_ESCAPE_3B_TOKEN2, _TC_ESCAPE_3B_TOKEN1, _TC_ESCAPE_2B_TOKEN2, _TC_ESCAPE_2B_TOKEN1:
+			if this.bsVersion >= 8 {
+				if dstIdx+3 >= dstEnd {
+					return dstEnd + 1
+				}
+
+				idx := _TC_STATIC_DICT_WORDS + 2 + int(cur) - int(_TC_ESCAPE_3B_TOKEN2)
+				dstIdx += this.emitWordIndex(dst[dstIdx:dstIdx+4], idx, 1)
+			} else {
+				dst[dstIdx] = cur
+				dstIdx++
+			}
 
 		case CR:
 			if this.isCRLF == false {
@@ -1023,23 +1016,46 @@ func (this *textCodec1) emitSymbols(src, dst []byte) int {
 	return dstIdx
 }
 
-func emitWordIndex1(dst []byte, val int) int {
-	// Emit word index (varint 5 bits + 7 bits + 7 bits)
-	if val < _TC_THRESHOLD1 {
-		dst[0] = byte(val)
-		return 1
+func (this *textCodec1) emitWordIndex(dst []byte, val int, mask int) int {
+	if this.bsVersion >= 8 {
+		if val < _TC_THRESHOLD1 {
+			dst[0] = byte(int(_TC_ESCAPE_TOKEN2) | mask)
+			dst[1] = byte(val)
+			return 2
+		}
+
+		if val < _TC_THRESHOLD2 {
+			dst[0] = byte(int(_TC_ESCAPE_2B_TOKEN2) | mask)
+			dst[1] = byte(val >> 7)
+			dst[2] = byte(0x80 | (val & 0x7F))
+			return 3
+		}
+
+		dst[0] = byte(int(_TC_ESCAPE_3B_TOKEN2) | mask)
+		dst[1] = byte(val >> 14)
+		dst[2] = byte((val >> 7) & 0x7F)
+		dst[3] = byte(0x80 | (val & 0x7F))
+		return 4
 	}
 
-	if val < _TC_THRESHOLD2 {
-		dst[0] = byte(0x80 | (val >> 7))
-		dst[1] = byte(0x7F & val)
+	dst[0] = byte(int(_TC_ESCAPE_TOKEN2) | mask)
+
+	// Emit word index (varint 5 bits + 7 bits + 7 bits)
+	if val < _TC_THRESHOLD1 {
+		dst[1] = byte(val)
 		return 2
 	}
 
-	dst[0] = byte(0xE0 | (val >> 14))
-	dst[1] = byte(0x80 | (val >> 7))
-	dst[2] = byte(0x7F & val)
-	return 3
+	if val < _TC_THRESHOLD2 {
+		dst[1] = byte(0x80 | (val >> 7))
+		dst[2] = byte(0x7F & val)
+		return 3
+	}
+
+	dst[1] = byte(0xE0 | (val >> 14))
+	dst[2] = byte(0x80 | (val >> 7))
+	dst[3] = byte(0x7F & val)
+	return 4
 }
 
 func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
@@ -1065,16 +1081,25 @@ func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 		cur := src[srcIdx]
 
 		if isText(cur) {
+			// Copy contiguous literal runs in a tight inner loop.
 			dst[dstIdx] = cur
 			srcIdx++
 			dstIdx++
+
+			for srcIdx < srcEnd && dstIdx < dstEnd && isText(src[srcIdx]) {
+				dst[dstIdx] = src[srcIdx]
+				srcIdx++
+				dstIdx++
+			}
+
 			continue
 		}
 
 		if (srcIdx > delimAnchor+3) && isDelimiter(cur) {
 			length := int32(srcIdx - delimAnchor - 1) // length > 2
 
-			if length <= _TC_MAX_WORD_LENGTH {
+			// Only hash and probe when the word is eligible for insertion into an empty slot.
+			if length <= _TC_MAX_WORD_LENGTH && (length > 3 || words < _TC_THRESHOLD2) {
 				h1 := _TC_HASH1
 				h1 = h1*_TC_HASH1 ^ int32(src[delimAnchor+1])*_TC_HASH2
 				h1 = h1*_TC_HASH1 ^ int32(src[delimAnchor+2])*_TC_HASH2
@@ -1083,39 +1108,28 @@ func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 					h1 = h1*_TC_HASH1 ^ int32(src[i])*_TC_HASH2
 				}
 
-				// Lookup word in dictionary
-				var pe *dictEntry
-				pe1 := this.dictMap[h1&this.hashMask]
+				if this.dictMap[h1&this.hashMask] == nil {
+					pe := &this.dictList[words]
 
-				// A hash collision check is not needed here: insertion is only allowed when
-				// the hash slot is nil, so the candidate contents cannot affect the outcome.
-				if pe1 != nil && pe1.hash == h1 && pe1.data>>24 == length {
-					pe = pe1
-				}
+					// Unmap a populated slot; v7 and earlier also cleared bucket 0 on first use.
+					if pe.ptr != nil {
+						this.dictMap[pe.hash&this.hashMask] = nil
+					} else if this.bsVersion < 8 {
+						this.dictMap[0] = nil
+					}
 
-				if pe == nil {
-					// Word not found in the dictionary or hash collision.
-					// Replace entry if not in static dictionary
-					if ((length > 3) || (words < _TC_THRESHOLD2)) && (pe1 == nil) {
-						pe = &this.dictList[words]
+					pe.ptr = src[delimAnchor+1:]
+					pe.hash = h1
+					pe.data = (length << 24) | int32(words)
 
-						if int(pe.data&_TC_MASK_LENGTH) >= this.staticDictSize {
-							// Reuse old entry
-							this.dictMap[pe.hash&this.hashMask] = nil
-							pe.ptr = src[delimAnchor+1:]
-							pe.hash = h1
-							pe.data = (length << 24) | int32(words)
-						}
+					this.dictMap[h1&this.hashMask] = pe
+					words++
+					maxWords = max(maxWords, words)
 
-						this.dictMap[h1&this.hashMask] = pe
-						words++
-						maxWords = max(maxWords, words)
-
-						// Dictionary full ? Expand or reset index to end of static dictionary
-						if words >= this.dictSize {
-							if this.expandDictionary() == false {
-								words = this.staticDictSize
-							}
+					// Dictionary full ? Expand or reset index to end of static dictionary
+					if words >= this.dictSize {
+						if this.expandDictionary() == false {
+							words = this.staticDictSize
 						}
 					}
 				}
@@ -1124,8 +1138,9 @@ func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 
 		srcIdx++
 
-		if cur == _TC_ESCAPE_TOKEN1 || cur == _TC_ESCAPE_TOKEN2 {
-			// Word in dictionary => read word index (varint 5 bits + 7 bits + 7 bits)
+		if cur == _TC_ESCAPE_TOKEN1 || cur == _TC_ESCAPE_TOKEN2 ||
+			(this.bsVersion >= 8 && cur >= _TC_ESCAPE_3B_TOKEN2 && cur <= _TC_ESCAPE_2B_TOKEN1) {
+			// Word in dictionary
 			if srcIdx >= srcEnd {
 				err = errors.New("Text transform failed. Truncated word index")
 				break
@@ -1134,7 +1149,55 @@ func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 			idx := int(src[srcIdx])
 			srcIdx++
 
-			if idx >= 128 {
+			if this.bsVersion >= 8 {
+				if cur <= _TC_ESCAPE_TOKEN1 {
+					if idx >= 128 {
+						err = errors.New("Text transform failed. Invalid index")
+						break
+					}
+				} else if cur >= _TC_ESCAPE_2B_TOKEN2 {
+					if srcIdx >= srcEnd {
+						err = errors.New("Text transform failed. Truncated word index")
+						break
+					}
+
+					idx2 := int(src[srcIdx])
+					srcIdx++
+
+					if (idx&0x80) != 0 || (idx2&0x80) == 0 {
+						err = errors.New("Text transform failed. Invalid index")
+						break
+					}
+
+					idx = (idx << 7) | (idx2 & 0x7F)
+
+					if idx < _TC_THRESHOLD1 || idx >= maxWords {
+						err = errors.New("Text transform failed. Invalid index")
+						break
+					}
+				} else {
+					if srcEnd-srcIdx < 2 {
+						err = errors.New("Text transform failed. Truncated word index")
+						break
+					}
+
+					idx2 := int(src[srcIdx])
+					idx3 := int(src[srcIdx+1])
+					srcIdx += 2
+
+					if (idx&0xE0) != 0 || (idx2&0x80) != 0 || (idx3&0x80) == 0 {
+						err = errors.New("Text transform failed. Invalid index")
+						break
+					}
+
+					idx = (idx << 14) | (idx2 << 7) | (idx3 & 0x7F)
+
+					if idx < _TC_THRESHOLD2 || idx >= maxWords {
+						err = errors.New("Text transform failed. Invalid index")
+						break
+					}
+				}
+			} else if idx >= 128 {
 				idx &= 0x7F
 
 				if srcIdx >= srcEnd {
@@ -1167,9 +1230,10 @@ func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 
 			pe := &this.dictList[idx]
 			length := int(pe.data>>24) & 0xFF
+			wptr := pe.ptr
 
-			// Add space if only delimiter between 2 words (not an escaped delimiter)
 			if length > 1 {
+				// Add space if only delimiter between 2 words (not an escaped delimiter)
 				if wordRun == true {
 					dst[dstIdx] = ' '
 					dstIdx++
@@ -1178,27 +1242,47 @@ func (this *textCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 				// Regular word entry
 				wordRun = true
 				delimAnchor = srcIdx
+
+				// Fast constant-size 8/16-byte copy when both source and destination have headroom.
+				if len(wptr) >= 16 && dstIdx+16 < dstEnd && length <= 16 {
+					copy(dst[dstIdx:dstIdx+8], wptr[:8])
+
+					if length > 8 {
+						copy(dst[dstIdx+8:dstIdx+16], wptr[8:16])
+					}
+				} else {
+					if wptr == nil || dstIdx+length >= dstEnd {
+						err = errors.New("Text transform failed. Invalid input data")
+						break
+					}
+
+					copy(dst[dstIdx:], wptr[0:length])
+				}
+
+				// Flip case of first character ?
+				if (cur & 1) == 0 {
+					dst[dstIdx] ^= 0x20
+				}
+
+				dstIdx += length
 			} else {
-				// Escape entry
+				if length == 0 || wptr == nil || dstIdx+1 >= dstEnd {
+					err = errors.New("Text transform failed. Invalid input data")
+					break
+				}
+
+				// Escape entry (1 byte)
 				wordRun = false
 				delimAnchor = srcIdx - 1
+				ch := wptr[0]
+
+				if (cur & 1) == 0 {
+					ch ^= 0x20
+				}
+
+				dst[dstIdx] = ch
+				dstIdx++
 			}
-
-			// Sanity check
-			if pe.ptr == nil || dstIdx+length >= dstEnd {
-				err = errors.New("Text transform failed. Invalid input data")
-				break
-			}
-
-			// Emit word
-			copy(dst[dstIdx:], pe.ptr[0:length])
-
-			// Flip case of first character ?
-			if cur == _TC_ESCAPE_TOKEN2 {
-				dst[dstIdx] ^= 0x20
-			}
-
-			dstIdx += length
 		} else {
 			wordRun = false
 			delimAnchor = srcIdx - 1
@@ -1240,14 +1324,14 @@ func newTextCodec2() (*textCodec2, error) {
 	this.dictList = make([]dictEntry, 0)
 	this.hashMask = int32(1<<this.logHashSize) - 1
 	this.staticDictSize = _TC_STATIC_DICT_WORDS
-	this.bsVersion = 7
+	this.bsVersion = 8
 	return this, nil
 }
 
 func newTextCodec2WithCtx(ctx *map[string]any) (*textCodec2, error) {
 	this := &textCodec2{}
 	log := uint32(_TC_LOG_HASHES_SIZE)
-	version := uint(7)
+	version := uint(8)
 
 	if ctx != nil {
 		if val, hasKey := (*ctx)["blockSize"]; hasKey {
@@ -1329,9 +1413,9 @@ func (this *textCodec2) reset(count int) {
 		this.dictMap[this.dictList[i].hash&this.hashMask] = &this.dictList[i]
 	}
 
-	// Pre-allocate all dictionary entries
+	// Clear dynamic pointers so only populated slots are unmapped on reuse.
 	for i := this.staticDictSize; i < this.dictSize; i++ {
-		this.dictList[i] = dictEntry{ptr: nil, hash: 0, data: int32(i)}
+		this.dictList[i].ptr = nil
 	}
 }
 
@@ -1377,13 +1461,30 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 	srcEnd := count
 	dstEnd := this.MaxEncodedLen(count)
 	dstEnd3 := dstEnd - 3
+	threshold3 := _TC_V7_INDEX_THRESHOLD3
+	elideLitSpace := false
+	if this.bsVersion >= 8 {
+		threshold3 = _TC_V8_INDEX_THRESHOLD3
+		elideLitSpace = true
+		if this.ctx != nil {
+			if tr, ok := (*this.ctx)["transform"].(string); ok && strings.Contains(strings.ToUpper(tr), "BWT") {
+				elideLitSpace = false
+			}
+		}
+	}
+
 	emitAnchor := 0 // never negative
 	words := this.staticDictSize
+	prevWasWord := false
 
 	// mode 0xx00000 : 5 bits available
 	// DOS encoded end of line (CR+LF) ?
 	this.isCRLF = mode&_TC_MASK_CRLF != 0
-	dst[0] = mode
+	if elideLitSpace {
+		dst[0] = mode | _TC_MASK_ELIDE_LIT_SPACE
+	} else {
+		dst[0] = mode
+	}
 	srcIdx := 0
 	dstIdx := 1
 
@@ -1451,13 +1552,13 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 					if ((length > 3) || (length == 3 && words < _TC_THRESHOLD2)) && (pe1 == nil) {
 						pe = &this.dictList[words]
 
-						if int(pe.data&_TC_MASK_LENGTH) >= this.staticDictSize {
-							// Reuse old entry
+						// Unmap only a populated slot.
+						if pe.ptr != nil {
 							this.dictMap[pe.hash&this.hashMask] = nil
-							pe.ptr = src[delimAnchor+1:]
-							pe.hash = h1
-							pe.data = (length << 24) | int32(words)
 						}
+						pe.ptr = src[delimAnchor+1:]
+						pe.hash = h1
+						pe.data = (length << 24) | int32(words)
 
 						// Update hash map
 						this.dictMap[h1&this.hashMask] = pe
@@ -1472,9 +1573,26 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 					}
 				} else {
 					// Word found in the dictionary
-					// Skip space if only delimiter between 2 word references
-					if (emitAnchor != delimAnchor) || (src[delimAnchor] != ' ') {
-						dstIdx += this.emitSymbols(src[emitAnchor:delimAnchor+1], dst[dstIdx:dstEnd])
+					// Skip space for dict+SP+dict, and (when elideLitSpace) dict+SP+lit and lit+SP+dict
+					emitStart := emitAnchor
+					emitEnd := delimAnchor + 1
+
+					if elideLitSpace {
+						if prevWasWord && emitStart < delimAnchor && src[emitStart] == ' ' && isText(src[emitStart+1]) {
+							emitStart++
+						}
+
+						if emitStart < delimAnchor && src[delimAnchor] == ' ' && isText(src[delimAnchor-1]) {
+							emitEnd = delimAnchor
+						}
+					}
+
+					if emitStart == delimAnchor && src[delimAnchor] == ' ' {
+						emitEnd = delimAnchor
+					}
+
+					if emitStart < emitEnd {
+						dstIdx += this.emitSymbols(src[emitStart:emitEnd], dst[dstIdx:dstEnd])
 					}
 
 					if dstIdx >= dstEnd3 {
@@ -1487,8 +1605,9 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 						dstIdx++
 					}
 
-					dstIdx += emitWordIndex(dst[dstIdx:dstIdx+3], int(pe.data&_TC_MASK_LENGTH))
+					dstIdx += emitWordIndex(dst[dstIdx:dstIdx+3], int(pe.data&_TC_MASK_LENGTH), threshold3)
 					emitAnchor = delimAnchor + 1 + int(pe.data>>24)
+					prevWasWord = true
 				}
 			}
 		}
@@ -1500,7 +1619,11 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 
 	if err == nil {
 		// Emit last symbols
-		dstIdx += this.emitSymbols(src[emitAnchor:srcEnd], dst[dstIdx:dstEnd])
+		emitStart := emitAnchor
+		if elideLitSpace && prevWasWord && emitStart+1 < srcEnd && src[emitStart] == ' ' && isText(src[emitStart+1]) {
+			emitStart++
+		}
+		dstIdx += this.emitSymbols(src[emitStart:srcEnd], dst[dstIdx:dstEnd])
 
 		if dstIdx > dstEnd {
 			err = errors.New("Text transform failed. Output buffer too small")
@@ -1526,7 +1649,12 @@ func (this *textCodec2) expandDictionary() bool {
 	}
 
 	for i := this.dictSize; i < newDictSize; i++ {
-		this.dictList[i] = dictEntry{ptr: nil, hash: 0, data: int32(i)}
+		this.dictList[i].ptr = nil
+	}
+
+	// Rebuild map in the same order after dictionary growth.
+	for i := 0; i < this.dictSize; i++ {
+		this.dictMap[this.dictList[i].hash&this.hashMask] = &this.dictList[i]
 	}
 
 	this.dictSize = newDictSize
@@ -1607,24 +1735,28 @@ func (this *textCodec2) emitSymbols(src, dst []byte) int {
 	return dstIdx
 }
 
-func emitWordIndex(dst []byte, wIdx int) int {
+func emitWordIndex(dst []byte, wIdx int, threshold3 int) int {
 	// 0x80 is reserved to first symbol case flip
-	if wIdx < _TC_V7_INDEX_BASE2 {
+	if wIdx < _TC_V7_INDEX_THRESHOLD2 {
 		dst[0] = byte(0x81 + wIdx)
 		return 1
 	}
 
-	if wIdx < _TC_V7_INDEX_BASE3 {
+	if wIdx < threshold3 {
 		// Encode the rank relative to the one-byte range.
-		wIdx -= _TC_V7_INDEX_BASE2
+		wIdx -= _TC_V7_INDEX_THRESHOLD2
 		dst[0] = byte(0xC0 | (wIdx >> 8))
 		dst[1] = byte(wIdx)
 		return 2
 	}
 
 	// Encode the rank relative to the one- and two-byte ranges.
-	wIdx -= _TC_V7_INDEX_BASE3
-	dst[0] = byte(0xF0 | (wIdx >> 16))
+	wIdx -= threshold3
+	prefix3 := 0xF0
+	if threshold3 == _TC_V8_INDEX_THRESHOLD3 {
+		prefix3 = 0xF8
+	}
+	dst[0] = byte(prefix3 | (wIdx >> 16))
 	dst[1] = byte(wIdx >> 8)
 	dst[2] = byte(wIdx)
 	return 3
@@ -1635,13 +1767,25 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 	words := this.staticDictSize
 	maxWords := this.staticDictSize
 	wordRun := false
+	prevWasLit := false
 	var err error
 	this.isCRLF = src[0]&_TC_MASK_CRLF != 0
+	elideLitSpace := this.bsVersion >= 8 && (src[0]&_TC_MASK_ELIDE_LIT_SPACE) != 0
 	srcIdx := 1
 	dstIdx := 0
 	srcEnd := len(src)
 	dstEnd := len(dst)
 	oldEncoding := this.bsVersion < 6
+	rankedEncoding := this.bsVersion >= 7
+	twoByteMask := 0x1F
+	if this.bsVersion >= 8 {
+		twoByteMask = 0x3F
+	}
+	threshold3 := _TC_V7_INDEX_THRESHOLD3
+	if this.bsVersion >= 8 {
+		threshold3 = _TC_V8_INDEX_THRESHOLD3
+	}
+
 	delimAnchor := srcIdx // previous delimiter
 
 	if isText(src[srcIdx]) {
@@ -1652,16 +1796,41 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 		cur := src[srcIdx]
 
 		if isText(cur) {
+			if elideLitSpace && wordRun {
+				dst[dstIdx] = ' '
+				dstIdx++
+				wordRun = false
+
+				if dstIdx >= dstEnd {
+					err = errors.New("Text transform failed. Output buffer too small")
+					break
+				}
+			}
+
+			if elideLitSpace {
+				delimAnchor = srcIdx - 1
+				prevWasLit = true
+			}
+
+			// Copy contiguous literal runs in a tight inner loop.
 			dst[dstIdx] = cur
 			srcIdx++
 			dstIdx++
+
+			for srcIdx < srcEnd && dstIdx < dstEnd && isText(src[srcIdx]) {
+				dst[dstIdx] = src[srcIdx]
+				srcIdx++
+				dstIdx++
+			}
+
 			continue
 		}
 
-		if (srcIdx > delimAnchor+3) && isDelimiter(cur) {
+		if (srcIdx > delimAnchor+3) && (isDelimiter(cur) || (elideLitSpace && prevWasLit && cur >= 128)) {
 			length := int32(srcIdx - delimAnchor - 1) // length > 2
 
-			if length <= _TC_MAX_WORD_LENGTH {
+			// Only hash and probe when the word is eligible for insertion into an empty slot.
+			if length <= _TC_MAX_WORD_LENGTH && (length > 3 || words < _TC_THRESHOLD2) {
 				h1 := _TC_HASH1
 				h1 = h1*_TC_HASH1 ^ int32(src[delimAnchor+1])*_TC_HASH2
 				h1 = h1*_TC_HASH1 ^ int32(src[delimAnchor+2])*_TC_HASH2
@@ -1670,39 +1839,28 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 					h1 = h1*_TC_HASH1 ^ int32(src[i])*_TC_HASH2
 				}
 
-				// Lookup word in dictionary
-				var pe *dictEntry
-				pe1 := this.dictMap[h1&this.hashMask]
+				if this.dictMap[h1&this.hashMask] == nil {
+					pe := &this.dictList[words]
 
-				// A hash collision check is not needed here: insertion is only allowed when
-				// the hash slot is nil, so the candidate contents cannot affect the outcome.
-				if pe1 != nil && pe1.hash == h1 && pe1.data>>24 == length {
-					pe = pe1
-				}
+					// Unmap a populated slot; v7 and earlier also cleared bucket 0 on first use.
+					if pe.ptr != nil {
+						this.dictMap[pe.hash&this.hashMask] = nil
+					} else if this.bsVersion < 8 {
+						this.dictMap[0] = nil
+					}
 
-				if pe == nil {
-					// Word not found in the dictionary or hash collision.
-					// Replace entry if not in static dictionary
-					if ((length > 3) || (words < _TC_THRESHOLD2)) && (pe1 == nil) {
-						pe = &this.dictList[words]
+					pe.ptr = src[delimAnchor+1:]
+					pe.hash = h1
+					pe.data = (length << 24) | int32(words)
 
-						if int(pe.data&_TC_MASK_LENGTH) >= this.staticDictSize {
-							// Reuse old entry
-							this.dictMap[pe.hash&this.hashMask] = nil
-							pe.ptr = src[delimAnchor+1:]
-							pe.hash = h1
-							pe.data = (length << 24) | int32(words)
-						}
+					this.dictMap[h1&this.hashMask] = pe
+					words++
+					maxWords = max(maxWords, words)
 
-						this.dictMap[h1&this.hashMask] = pe
-						words++
-						maxWords = max(maxWords, words)
-
-						// Dictionary full ? Expand or reset index to end of static dictionary
-						if words >= this.dictSize {
-							if this.expandDictionary() == false {
-								words = this.staticDictSize
-							}
+					// Dictionary full ? Expand or reset index to end of static dictionary
+					if words >= this.dictSize {
+						if this.expandDictionary() == false {
+							words = this.staticDictSize
 						}
 					}
 				}
@@ -1713,6 +1871,10 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 		flipMask := byte(0)
 
 		if cur >= 128 {
+			if elideLitSpace && prevWasLit {
+				wordRun = true
+			}
+			prevWasLit = false
 			// Word in dictionary => read word index (varint 5 bits + 7 bits + 7 bits)
 			var idx int
 
@@ -1755,8 +1917,6 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 					}
 				}
 			} else {
-				rankedEncoding := this.bsVersion >= 7
-
 				if cur == _TC_MASK_FLIP_CASE {
 					// Flip first char case
 					flipMask = 0x20
@@ -1771,14 +1931,17 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 				}
 
 				// Read word index
-				// 10xxxxxx => 1 byte
-				// 110xxxxx => 2 bytes
-				// 1111xxxx => 3 bytes
+				// 10xxxxxx => 1 byte (0x81..0xBF)
+				// 11xxxxxx => 2 bytes (0xC0..0xDF in v7, 0xC0..0xF7 in v8)
+				// 1111xxxx => 3 bytes (0xF0..0xFF in v7, 0xF8..0xFF in v8)
 				idx = int(cur) & 0x7F
 				oneByte := idx < 64
 
 				if idx >= 64 {
 					threeBytes := idx >= 112
+					if this.bsVersion >= 8 {
+						threeBytes = idx >= 120
+					}
 
 					if threeBytes {
 						if srcEnd-srcIdx < 2 {
@@ -1786,7 +1949,11 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 							break
 						}
 
-						idx = ((idx & 0x0F) << 16) | (int(src[srcIdx]) << 8) | int(src[srcIdx+1])
+						threeByteMask := 0x0F
+						if this.bsVersion >= 8 {
+							threeByteMask = 0x07
+						}
+						idx = ((idx & threeByteMask) << 16) | (int(src[srcIdx]) << 8) | int(src[srcIdx+1])
 						srcIdx += 2
 					} else {
 						if srcIdx >= srcEnd {
@@ -1794,7 +1961,11 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 							break
 						}
 
-						idx = ((idx & 0x1F) << 8) | int(src[srcIdx])
+						if this.bsVersion < 8 && idx >= 96 {
+							err = errors.New("Text transform failed. Invalid word index")
+							break
+						}
+						idx = ((idx & twoByteMask) << 8) | int(src[srcIdx])
 						srcIdx++
 					}
 
@@ -1803,9 +1974,9 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 						// zero or negative dictionary indexes for malformed
 						// multi-byte encodings such as C0 00 or F0 00 00.
 						if threeBytes {
-							idx += _TC_V7_INDEX_BASE3
+							idx += threshold3
 						} else {
-							idx += _TC_V7_INDEX_BASE2
+							idx += _TC_V7_INDEX_THRESHOLD2
 						}
 
 						if idx >= maxWords {
@@ -1840,9 +2011,10 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 
 			pe := &this.dictList[idx]
 			length := int(pe.data>>24) & 0xFF
+			wptr := pe.ptr
 
-			// Add space if only delimiter between 2 words (not an escaped delimiter)
 			if length > 1 {
+				// Add space if only delimiter between 2 words (not an escaped delimiter)
 				if wordRun == true {
 					dst[dstIdx] = ' '
 					dstIdx++
@@ -1851,24 +2023,38 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 				// Regular word entry
 				wordRun = true
 				delimAnchor = srcIdx
+
+				// Fast constant-size 8/16-byte copy when both source and destination have headroom.
+				if len(wptr) >= 16 && dstIdx+16 < dstEnd && length <= 16 {
+					copy(dst[dstIdx:dstIdx+8], wptr[:8])
+
+					if length > 8 {
+						copy(dst[dstIdx+8:dstIdx+16], wptr[8:16])
+					}
+				} else {
+					if wptr == nil || dstIdx+length >= dstEnd {
+						err = errors.New("Text transform failed. Invalid input data")
+						break
+					}
+
+					copy(dst[dstIdx:], wptr[0:length])
+				}
+
+				// Flip case of first character
+				dst[dstIdx] ^= flipMask
+				dstIdx += length
 			} else {
-				// Escape entry
+				if length == 0 || wptr == nil || dstIdx+1 >= dstEnd {
+					err = errors.New("Text transform failed. Invalid input data")
+					break
+				}
+
+				// Escape entry (1 byte)
 				wordRun = false
 				delimAnchor = srcIdx - 1
+				dst[dstIdx] = wptr[0] ^ flipMask
+				dstIdx++
 			}
-
-			// Sanity check
-			if pe.ptr == nil || dstIdx+length >= dstEnd {
-				err = errors.New("Text transform failed. Invalid input data")
-				break
-			}
-
-			// Emit word
-			copy(dst[dstIdx:], pe.ptr[0:length])
-
-			// Flip case of first character
-			dst[dstIdx] ^= flipMask
-			dstIdx += length
 		} else {
 			if cur == _TC_ESCAPE_TOKEN1 {
 				if srcIdx >= srcEnd {
@@ -1895,6 +2081,7 @@ func (this *textCodec2) Inverse(src, dst []byte) (uint, uint, error) {
 			}
 
 			wordRun = false
+			prevWasLit = false
 			delimAnchor = srcIdx - 1
 		}
 	}
