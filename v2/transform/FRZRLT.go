@@ -47,16 +47,39 @@ func (this *FRZRLT) Forward(src, dst []byte) (uint, uint, error) {
 	if &src[0] == &dst[0] {
 		return 0, 0, errors.New("Input and output buffers cannot be equal")
 	}
+	// Bijective rank/symbol tables: r2s[r] holds symbol at rank r, s2r[c] holds rank of c.
 	var r2s, s2r [256]byte
 	for i := range r2s {
 		r2s[i] = byte(i)
 		s2r[i] = byte(i)
 	}
+	keepMask := [8]uint64{
+		0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFF0000,
+		0xFFFFFFFFFF000000, 0xFFFFFFFF00000000,
+		0xFFFFFF00000000FF, 0xFFFF0000000000FF,
+		0xFF000000000000FF, 0x00000000000000FF,
+	}
+	shiftMask := [8]uint64{
+		0x0000000000000000, 0x000000000000FF00,
+		0x0000000000FFFF00, 0x00000000FFFFFF00,
+		0x000000FFFFFF0000, 0x0000FFFFFFFF0000,
+		0x00FFFFFFFFFF0000, 0xFFFFFFFFFFFF0000,
+	}
+	lowKeep := [8]uint64{
+		0x0000000000000000, 0x00000000000000FF,
+		0x000000000000FFFF, 0x0000000000FFFFFF,
+		0x00000000FFFFFFFF, 0x000000FFFFFFFFFF,
+		0x0000FFFFFFFFFFFF, 0x00FFFFFFFFFFFFFF,
+	}
+	// Keep r2s[0..7] in a register; s2r is only maintained for ranks >= 8.
+	r07 := uint64(0x0706050403020100)
 	srcIdx, dstIdx := 0, 0
 	for srcIdx < len(src) {
-		c0 := r2s[0]
+		c0 := byte(r07)
+		// Fast path for rank-0 runs: repeated occurrences of r2s[0] leave rank tables unchanged.
 		if src[srcIdx] == c0 {
 			runLength := 1
+			// Only enter the 64-bit word scan for runs of length >= 2 to avoid overhead on length-1 runs.
 			if srcIdx+1 < len(src) && src[srcIdx+1] == c0 {
 				runLength = 2
 				repeated := uint64(c0) * 0x0101010101010101
@@ -73,6 +96,7 @@ func (this *FRZRLT) Forward(src, dst []byte) (uint, uint, error) {
 				}
 			}
 			srcIdx += runLength
+			// Fast emit for 1-byte run codes (length 1 -> 0, length 2 -> 1).
 			if runLength <= 2 {
 				if dstIdx == len(src) {
 					return uint(srcIdx), uint(dstIdx), errors.New("FRZRLT forward transform would expand input")
@@ -81,6 +105,7 @@ func (this *FRZRLT) Forward(src, dst []byte) (uint, uint, error) {
 				dstIdx++
 				continue
 			}
+			// Encode runLength in base-2: emit bits of (runLength + 1) except the MSB.
 			run := uint64(runLength) + 1
 			log := bits.Len64(run) - 1
 			if log > len(src)-dstIdx {
@@ -99,32 +124,59 @@ func (this *FRZRLT) Forward(src, dst []byte) (uint, uint, error) {
 			}
 			continue
 		}
+		// Non-zero rank: encode r in [1..253] as (r + 1), or escape r in [254..255] via 0xFF.
 		c := src[srcIdx]
-		rank := int(s2r[c])
-		needed := 1
-		if rank >= 254 {
-			needed = 2
-		}
-		if needed > len(src)-dstIdx {
-			return uint(srcIdx), uint(dstIdx), errors.New("FRZRLT forward transform would expand input")
-		}
-		if rank >= 254 {
-			dst[dstIdx] = 255
-			dst[dstIdx+1] = byte(rank - 254)
-			dstIdx += 2
-		} else {
+		srcIdx++
+		x := r07 ^ (uint64(c) * 0x0101010101010101)
+		m := (x - 0x0101010101010101) & ^x & 0x8080808080808080
+		if m != 0 {
+			if dstIdx == len(src) {
+				return uint(srcIdx), uint(dstIdx), errors.New("FRZRLT forward transform would expand input")
+			}
+			rank := bits.TrailingZeros64(m) >> 3
 			dst[dstIdx] = byte(rank + 1)
 			dstIdx++
+			r07 = (r07 & keepMask[rank]) | ((r07 << 8) & shiftMask[rank]) | (uint64(c) << uint((rank>>2)<<3))
+		} else {
+			rank := int(s2r[c])
+			needed := 1
+			if rank >= 254 {
+				needed = 2
+			}
+			if needed > len(src)-dstIdx {
+				return uint(srcIdx), uint(dstIdx), errors.New("FRZRLT forward transform would expand input")
+			}
+			if rank >= 254 {
+				dst[dstIdx] = 255
+				dst[dstIdx+1] = byte(rank - 254)
+				dstIdx += 2
+			} else {
+				dst[dstIdx] = byte(rank + 1)
+				dstIdx++
+			}
+			// Move-Quarter update: promote c from rank to pos = rank >> 2.
+			pos := rank >> 2
+			if pos < 8 {
+				evicted := byte(r07 >> 56)
+				lk := lowKeep[pos]
+				r07 = (r07 & lk) | ((r07 & ^lk) << 8) | (uint64(c) << uint(pos<<3))
+				for k := rank; k > 8; k-- {
+					previous := r2s[k-1]
+					r2s[k] = previous
+					s2r[previous] = byte(k)
+				}
+				r2s[8] = evicted
+				s2r[evicted] = 8
+			} else {
+				for k := rank; k > pos; k-- {
+					previous := r2s[k-1]
+					r2s[k] = previous
+					s2r[previous] = byte(k)
+				}
+				r2s[pos] = c
+				s2r[c] = byte(pos)
+			}
 		}
-		srcIdx++
-		pos := rank >> 2
-		for k := rank; k > pos; k-- {
-			previous := r2s[k-1]
-			r2s[k] = previous
-			s2r[previous] = byte(k)
-		}
-		r2s[pos] = c
-		s2r[c] = byte(pos)
 	}
 	return uint(srcIdx), uint(dstIdx), nil
 }
@@ -139,6 +191,8 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 	if &src[0] == &dst[0] {
 		return 0, 0, errors.New("Input and output buffers cannot be equal")
 	}
+	// Inverse only needs r2s[256]; keep r2s[0..7] resident in a 64-bit register
+	// to eliminate memory traffic on hot small ranks.
 	var r2s [256]byte
 	for i := range r2s {
 		r2s[i] = byte(i)
@@ -159,8 +213,10 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 	srcIdx, dstIdx := 0, 0
 	for srcIdx < len(src) {
 		val := src[srcIdx]
+		// Decode zero-run codes (bytes 0 and 1) directly as repeated emissions of r2s[0].
 		if val <= 1 {
 			c0 := byte(r07)
+			// Fast path for 1-byte zero-run codes (length 1 or 2) followed by a non-zero rank byte.
 			if srcIdx+1 < len(src) && src[srcIdx+1] > 1 {
 				runLength := 1 + int(val)
 				if runLength > len(dst)-dstIdx {
@@ -174,6 +230,7 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 				srcIdx++
 				val = src[srcIdx]
 			} else {
+				// Multi-byte bijective base-2 run length: reconstruct (runLength + 1) with forced MSB = 1.
 				run := uint64(1)
 				limit := uint64(len(dst)-dstIdx) + 1
 				for {
