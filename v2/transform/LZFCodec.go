@@ -56,8 +56,8 @@ func (this *LZFCodec) MaxEncodedLen(srcLen int) int {
 	return srcLen + srcLen/64 + 32
 }
 
-func hashLZF(value uint64) int {
-	return int(((value << 16) * uint64(0x1E35A7BD)) >> (64 - _LZF_HASH_LOG))
+func hashLZF(value uint64, shift uint) int {
+	return int(((value << 16) * uint64(0xCF1BBCDCB7A56463)) >> shift)
 }
 
 func findMatchLZF(src []byte, pos, ref, limit int) int {
@@ -141,11 +141,24 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		return 0, 0, errors.New("LZF forward transform skip: output buffer is too small")
 	}
 
-	if len(this.hashes) == 0 {
-		this.hashes = make([]int32, 1<<_LZF_HASH_LOG)
+	hashLog := _LZF_HASH_LOG
+
+	if count <= 2048 {
+		hashLog = 12
+	} else if count <= 16384 {
+		hashLog = 15
+	} else if count <= 131072 {
+		hashLog = 17
 	}
 
-	for i := range this.hashes {
+	hashSize := 1 << hashLog
+	hashShift := uint(64 - hashLog)
+
+	if len(this.hashes) < hashSize {
+		this.hashes = make([]int32, hashSize)
+	}
+
+	for i := 0; i < hashSize; i++ {
 		this.hashes[i] = -1
 	}
 
@@ -166,7 +179,7 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		ref := -1
 		startPos := pos
 		currentWord := binary.LittleEndian.Uint64(src[pos:])
-		idx := hashLZF(currentWord)
+		idx := hashLZF(currentWord, hashShift)
 		candidate := int(this.hashes[idx])
 		pos1 := startPos + 1
 		nextWord := currentWord >> 8
@@ -174,7 +187,12 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		matchAtPos1 := repeat >= _LZF_MIN_DISTANCE && repeat <= pos1 &&
 			((nextWord^binary.LittleEndian.Uint64(src[refAtPos1:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
 
+		// Try only the repeat distance at the next position before the current hash.
 		if matchAtPos1 {
+			if pos-candidate >= _LZF_MIN_DISTANCE {
+				this.hashes[idx] = int32(pos)
+			}
+
 			pos = pos1
 			ref = refAtPos1
 		} else {
@@ -183,6 +201,8 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 				((currentWord^binary.LittleEndian.Uint64(src[candidate:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
 
 			if !prefixMatch {
+				// Keep a matching candidate while it is too close to encode; later
+				// positions may use it once its distance reaches _LZF_MIN_DISTANCE.
 				this.hashes[idx] = int32(pos)
 			} else if candidateDistance >= _LZF_MIN_DISTANCE {
 				this.hashes[idx] = int32(pos)
@@ -196,30 +216,93 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 			}
 		}
 
+		// Use the pos+1 bound for both searches to avoid recomputing it.
 		remaining := srcEnd - startPos
 		maxMatch := min(remaining-1, _LZF_MAX_MATCH)
 		length := findMatchLZF(src, pos, ref, maxMatch)
 
+		// If startPos also has a valid hash candidate, prefer it when it yields a longer match.
+		if matchAtPos1 {
+			candidateDistance := startPos - candidate
+
+			if candidate >= 0 && candidateDistance >= _LZF_MIN_DISTANCE && candidateDistance <= maxDistance &&
+				binary.LittleEndian.Uint32(src[startPos+length-3:]) == binary.LittleEndian.Uint32(src[candidate+length-3:]) &&
+				((currentWord^binary.LittleEndian.Uint64(src[candidate:]))&uint64(0x0000FFFFFFFFFFFF)) == 0 {
+				length0 := findMatchLZF(src, startPos, candidate, maxMatch)
+
+				if length0 > length+1 {
+					pos = startPos
+					ref = candidate
+					length = length0
+					matchAtPos1 = false
+				}
+			}
+		}
+
+		// Probe the next position and prefer an equally long match there,
+		// since it reaches one byte farther. Keep the mandatory literal tail.
 		if length < remaining {
-			h1 := hashLZF(nextWord)
+			h1 := hashLZF(nextWord, hashShift)
 			candidate1 := int(this.hashes[h1])
 			candidateDistance1 := pos1 - candidate1
+
+			// Hash entries always refer to previously scanned positions.
 			prefixMatch1 := candidate1 >= 0 && candidateDistance1 <= maxDistance &&
 				((nextWord^binary.LittleEndian.Uint64(src[candidate1:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
 
 			if candidateDistance1 >= _LZF_MIN_DISTANCE {
 				this.hashes[h1] = int32(pos1)
 
+				// Test the last four bytes before extending a competing match.
 				if prefixMatch1 && binary.LittleEndian.Uint32(src[pos1+length-3:]) == binary.LittleEndian.Uint32(src[candidate1+length-3:]) {
 					length1 := findMatchLZF(src, pos1, candidate1, maxMatch)
+					take1 := length1 > length+3
 
-					if length1 >= length {
+					if !take1 {
+						v0 := uint32((pos - ref) - _LZF_MIN_DISTANCE)
+						w0 := 0
+
+						if !matchAtPos1 {
+							if v0 < 1024 {
+								w0 = 1
+							} else if v0 < 262144 {
+								w0 = 2
+							} else {
+								w0 = 3
+							}
+						}
+
+						v1 := uint32(candidateDistance1 - _LZF_MIN_DISTANCE)
+						w1 := 0
+
+						if candidateDistance1 != repeat {
+							if v1 < 1024 {
+								w1 = 1
+							} else if v1 < 262144 {
+								w1 = 2
+							} else {
+								w1 = 3
+							}
+						}
+
+						penalty := max(w1-w0, 0)
+
+						if pos == anchor && !matchAtPos1 {
+							penalty++
+						}
+
+						take1 = length1 > length+penalty
+					}
+
+					if take1 {
 						pos = pos1
 						ref = candidate1
 						length = length1
 					}
 				}
 			} else if !prefixMatch1 {
+				// Keep a matching candidate while it is too close to encode;
+				// later positions may use it once its distance reaches _LZF_MIN_DISTANCE.
 				this.hashes[h1] = int32(pos1)
 			}
 		}
@@ -232,16 +315,22 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 
 		literals := pos - anchor
 
+		// Token bits    Meaning
+		// 0011MMMM      Repeat-distance match.
+		// 00LLLLLL      For tokens 0x00..0x2E, literal count = LLLLLL + 1 (1..47 bytes).
+		//               Token 0x2F is followed by an encoded length N for 48 + N literals.
+		// FFDDMMMM      Explicit-distance match (FF=01,10,11); FF selects
+		//               1-3 distance bytes and DD holds the low two bits of (distance - 8).
 		if literals > 0 {
 			if literals < 48 {
-				dst[encoded] = byte(literals + 15)
+				dst[encoded] = byte(literals - 1)
 				encoded++
 			} else {
 				if literals >= 1<<24 {
 					return uint(count), uint(encoded), errors.New("LZF forward transform skip: too many literals")
 				}
 
-				dst[encoded] = 0x3F
+				dst[encoded] = 0x2F
 				encoded++
 				encoded += writeLengthLZF(dst[encoded:], literals-48)
 			}
@@ -250,14 +339,21 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 			encoded += literals
 		}
 
+		// For either match type, MMMM=0..14 means length 6..20; MMMM=15
+		// adds an extension for (length - 21).
 		lenExtra := length - _LZF_MIN_MATCH
 		lenNibble := min(lenExtra, 15)
 		distance := pos - ref
 
 		if distance == repeat {
-			dst[encoded] = byte(lenNibble)
+			// Repeat match token 0011MMMM: reuse the last match distance.
+			// The fixed prefix is a type marker, not encoded distance bits.
+			dst[encoded] = byte(0x30 | lenNibble)
 			encoded++
 		} else {
+			// Pack (distance - 8): low two bits in DD, remaining bits in
+			// 1/2/3 little-endian bytes. One byte covers distances 8..1031;
+			// two cover 1032..262151; larger distances use three bytes.
 			value := uint32(distance - _LZF_MIN_DISTANCE)
 			width := 1
 
@@ -278,11 +374,11 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		}
 
 		anchor = pos + length
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[pos+2:]))] = int32(pos + 2)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[pos+4:]))] = int32(pos + 4)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-4:]))] = int32(anchor - 4)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-3:]))] = int32(anchor - 3)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-1:]))] = int32(anchor - 1)
+		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[pos+2:]), hashShift)] = int32(pos + 2)
+		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[pos+4:]), hashShift)] = int32(pos + 4)
+		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-4:]), hashShift)] = int32(anchor - 4)
+		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-3:]), hashShift)] = int32(anchor - 3)
+		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-1:]), hashShift)] = int32(anchor - 1)
 		pos = anchor
 		repeat = distance
 		misses = 0
@@ -291,14 +387,14 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 	literals := count - anchor
 
 	if literals < 48 {
-		dst[encoded] = byte(literals + 15)
+		dst[encoded] = byte(literals - 1)
 		encoded++
 	} else {
 		if literals >= 1<<24 {
 			return uint(count), uint(encoded), errors.New("LZF forward transform skip: too many literals")
 		}
 
-		dst[encoded] = 0x3F
+		dst[encoded] = 0x2F
 		encoded++
 		encoded += writeLengthLZF(dst[encoded:], literals-48)
 	}
@@ -362,8 +458,8 @@ func (this *LZFCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		token := int(src[ip])
 		ip++
 
-		if token < 16 || token >= 64 {
-			// Match token: 0000MMMM repeats the previous distance, while
+		if token >= 0x30 {
+			// Match token: 0011MMMM repeats the previous distance, while
 			// FFDDMMMM carries one to three explicit distance bytes.
 			distance := repeat
 			width := token >> 6
@@ -405,11 +501,11 @@ func (this *LZFCodec) Inverse(src, dst []byte) (uint, uint, error) {
 			op += length
 			repeat = distance
 		} else {
-			// Literal tokens 16..62 encode lengths 1..47; 0x3F extends
+			// Literal tokens 0..46 encode lengths 1..47; 0x2F extends
 			// from 48 bytes.
-			literals := token - 15
+			literals := token + 1
 
-			if token == 0x3F {
+			if token == 0x2F {
 				extra, ok := readLengthLZF(src, &ip, count)
 				if !ok {
 					return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated literal length")
