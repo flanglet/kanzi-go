@@ -1494,16 +1494,16 @@ func TestLZPVersionedWireFormat(t *testing.T) {
 			want := legacy
 			if version == 8 {
 				want = append([]byte{62}, legacy...)
-			}
 
-			encoded := make([]byte, codec.MaxEncodedLen(len(input)))
-			read, written, err := codec.Forward(input, encoded)
-			if err != nil || read != uint(len(input)) || !bytes.Equal(encoded[:written], want) {
-				t.Fatalf("forward: read=%d written=%d err=%v", read, written, err)
+				encoded := make([]byte, codec.MaxEncodedLen(len(input)))
+				read, written, err := codec.Forward(input, encoded)
+				if err != nil || read != uint(len(input)) || !bytes.Equal(encoded[:written], want) {
+					t.Fatalf("forward: read=%d written=%d err=%v", read, written, err)
+				}
 			}
 
 			decoded := make([]byte, len(input))
-			read, written, err = codec.Inverse(want, decoded)
+			read, written, err := codec.Inverse(want, decoded)
 			if err != nil || read != uint(len(want)) || written != uint(len(input)) || !bytes.Equal(decoded, input) {
 				t.Fatalf("inverse: read=%d written=%d err=%v", read, written, err)
 			}
