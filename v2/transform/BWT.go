@@ -28,7 +28,7 @@ const (
 	_BWT_NB_FASTBITS           = 17
 	_BWT_MASK_FASTBITS         = (1 << _BWT_NB_FASTBITS) - 1
 	_BWT_BLOCK_SIZE_THRESHOLD1 = 256
-	_BWT_BLOCK_SIZE_THRESHOLD2 = 4 * 1024 * 1024
+	_BWT_BLOCK_SIZE_THRESHOLD2 = 2 * 1024 * 1024
 )
 
 // The Burrows-Wheeler Transform is a reversible transform based on
@@ -70,7 +70,7 @@ const (
 // BWT Burrows Wheeler Transform
 type BWT struct {
 	buffer         []int32
-	primaryIndexes [8]uint
+	primaryIndexes [16]uint
 	saAlgo         *DivSufSort
 	jobs           uint
 }
@@ -79,7 +79,7 @@ type BWT struct {
 func NewBWT() (*BWT, error) {
 	this := &BWT{}
 	this.buffer = make([]int32, 0)
-	this.primaryIndexes = [8]uint{}
+	this.primaryIndexes = [16]uint{}
 	this.jobs = 1
 	return this, nil
 }
@@ -89,7 +89,7 @@ func NewBWT() (*BWT, error) {
 func NewBWTWithCtx(ctx *map[string]any) (*BWT, error) {
 	this := &BWT{}
 	this.buffer = make([]int32, 0)
-	this.primaryIndexes = [8]uint{}
+	this.primaryIndexes = [16]uint{}
 	this.jobs = 1
 
 	if ctx != nil {
@@ -176,6 +176,10 @@ func (this *BWT) Forward(src, dst []byte) (uint, uint, error) {
 // to the destination. Returns number of bytes read, number of bytes
 // written and possibly an error.
 func (this *BWT) Inverse(src, dst []byte) (uint, uint, error) {
+	return this.inverse(src, dst, GetBWTChunks(len(src)))
+}
+
+func (this *BWT) inverse(src, dst []byte, chunks int) (uint, uint, error) {
 	if len(src) == 0 || len(dst) == 0 {
 		return 0, 0, nil
 	}
@@ -201,14 +205,14 @@ func (this *BWT) Inverse(src, dst []byte) (uint, uint, error) {
 
 	// Find the fastest way to implement inverse based on block size
 	if count <= _BWT_BLOCK_SIZE_THRESHOLD2 {
-		return this.inverseMergeTPSI(src, dst, count)
+		return this.inverseMergeTPSI(src, dst, count, chunks)
 	}
 
-	return this.inverseBiPSIv2(src, dst, count)
+	return this.inverseBiPSIv2(src, dst, count, chunks)
 }
 
 // When count <= _BWT_BLOCK_SIZE_THRESHOLD2, mergeTPSI algo. Always in one chunk
-func (this *BWT) inverseMergeTPSI(src, dst []byte, count int) (uint, uint, error) {
+func (this *BWT) inverseMergeTPSI(src, dst []byte, count, chunks int) (uint, uint, error) {
 	if len(src) == 0 || len(dst) == 0 {
 		return 0, 0, nil
 	}
@@ -255,7 +259,7 @@ func (this *BWT) inverseMergeTPSI(src, dst []byte, count int) (uint, uint, error
 		buckets[val]++
 	}
 
-	if GetBWTChunks(count) != 8 {
+	if chunks != 8 {
 		t := int32(pIdx - 1)
 
 		for i := range src {
@@ -358,7 +362,7 @@ func (this *BWT) inverseMergeTPSI(src, dst []byte, count int) (uint, uint, error
 }
 
 // When count > _BWT_BLOCK_SIZE_THRESHOLD2, biPSIv2 algo
-func (this *BWT) inverseBiPSIv2(src, dst []byte, count int) (uint, uint, error) {
+func (this *BWT) inverseBiPSIv2(src, dst []byte, count, chunks int) (uint, uint, error) {
 	// Lazy dynamic memory allocations
 	minLenBuf := max(count+1, 256)
 
@@ -372,7 +376,7 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count int) (uint, uint, error) 
 		return 0, 0, errors.New("Invalid input: corrupted BWT primary index")
 	}
 
-	for i := 1; i < 8; i++ {
+	for i := 1; i < chunks; i++ {
 		p := int(this.PrimaryIndex(i))
 
 		if p <= 0 || p > count {
@@ -437,21 +441,46 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count int) (uint, uint, error) 
 	}
 
 	data := this.buffer
+	// Every slot in [1..count] except the lastc sentinel is written below.
+	data[0] = 0
+	data[buckets[lastc]-1] = 0
+
+	// Locate the unique symbol whose frequency range contains pIdx and
+	// pre-decrement freqs[c] for all c > cP so src[p] needs no branch.
+	cP := 255
+
+	for c := 0; c < 256; c++ {
+		endC := count + 1
+		if c < 255 {
+			endC = freqs[c+1]
+		}
+
+		if freqs[c] <= pIdx && pIdx < endC {
+			cP = c
+			break
+		}
+	}
+
+	for c := cP + 1; c < 256; c++ {
+		freqs[c]--
+	}
+
+	skipP := pIdx
 
 	for i := 0; i < pIdx; i++ {
 		c := int(src[i])
 		p := freqs[c]
 		freqs[c]++
 
-		if p < pIdx {
-			idx := (c << 8) | int(src[p])
-			data[buckets[idx]] = int32(i)
-			buckets[idx]++
-		} else if p > pIdx {
-			idx := (c << 8) | int(src[p-1])
-			data[buckets[idx]] = int32(i)
-			buckets[idx]++
+		if p == skipP && c == cP {
+			freqs[c]--
+			skipP = -1
+			continue
 		}
+
+		idx := (c << 8) | int(src[p])
+		data[buckets[idx]] = int32(i)
+		buckets[idx]++
 	}
 
 	for i := pIdx; i < count; i++ {
@@ -459,15 +488,15 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count int) (uint, uint, error) 
 		p := freqs[c]
 		freqs[c]++
 
-		if p < pIdx {
-			idx := (c << 8) | int(src[p])
-			data[buckets[idx]] = int32(i + 1)
-			buckets[idx]++
-		} else if p > pIdx {
-			idx := (c << 8) | int(src[p-1])
-			data[buckets[idx]] = int32(i + 1)
-			buckets[idx]++
+		if p == skipP && c == cP {
+			freqs[c]--
+			skipP = -1
+			continue
 		}
+
+		idx := (c << 8) | int(src[p])
+		data[buckets[idx]] = int32(i + 1)
+		buckets[idx]++
 	}
 
 	for c := 0; c < 256; c++ {
@@ -477,8 +506,6 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count int) (uint, uint, error) 
 			buckets[(d<<8)|c], buckets[c256|d] = buckets[c256|d], buckets[(d<<8)|c]
 		}
 	}
-
-	chunks := GetBWTChunks(count)
 
 	// Build inverse
 	// Several chunks may be decoded concurrently (depending on the availability
@@ -938,7 +965,11 @@ func GetBWTChunks(size int) int {
 		return 1
 	}
 
-	return 8
+	if size <= _BWT_BLOCK_SIZE_THRESHOLD2 {
+		return 8
+	}
+
+	return 16
 }
 
 // MaxEncodedLen returns the max size required for the encoding output buffer

@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	_BWT_MAX_HEADER_SIZE = 1 + 8*4
+	_BWT_MAX_HEADER_SIZE = 1 + 16*4
 )
 
 // Utility class to en/de-code a BWT data block and its associated primary index(es)
@@ -153,6 +153,7 @@ func (this *BWTBlockCodec) Inverse(src, dst []byte) (uint, uint, error) {
 
 	srcIdx := 0
 	blockSize := len(src)
+	var chunks int
 
 	if this.bsVersion > 5 {
 		if blockSize < 1 {
@@ -163,14 +164,15 @@ func (this *BWTBlockCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		mode := src[0]
 		logNbChunks := uint(mode>>2) & 0x07
 		pIndexSize := int(mode&0x03) + 1
-		chunks := 1 << logNbChunks
+		chunks = 1 << logNbChunks
 		headerSize := chunks*pIndexSize + 1
 
 		if len(src) < headerSize || blockSize < headerSize {
 			return 0, 0, errors.New("BWT inverse transform failed: invalid header size")
 		}
 
-		if chunks != GetBWTChunks(blockSize-headerSize) {
+		expected := GetBWTChunks(blockSize - headerSize)
+		if chunks != expected && !(expected == 16 && chunks == 8) {
 			return 0, 0, errors.New("BWT inverse transform failed: invalid number of chunks")
 		}
 
@@ -195,7 +197,11 @@ func (this *BWTBlockCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		srcIdx += headerSize
 		blockSize -= headerSize
 	} else {
-		chunks := GetBWTChunks(len(src))
+		// Legacy headers omit the count and use at most eight indexes.
+		chunks = 1
+		if blockSize >= _BWT_BLOCK_SIZE_THRESHOLD1 {
+			chunks = 8
+		}
 
 		for i := 0; i < chunks; i++ {
 			// Read block header (mode + primary index). See top of file for format
@@ -229,7 +235,7 @@ func (this *BWTBlockCodec) Inverse(src, dst []byte) (uint, uint, error) {
 	}
 
 	// Apply inverse Transform
-	return this.bwt.Inverse(src[srcIdx:srcIdx+blockSize], dst)
+	return this.bwt.inverse(src[srcIdx:srcIdx+blockSize], dst, chunks)
 }
 
 // MaxEncodedLen returns the max size required for the encoding output buffer
