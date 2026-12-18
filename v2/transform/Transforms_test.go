@@ -27,7 +27,7 @@ import (
 
 // Keep this aligned with the active stream format. Pending v8 codecs and their
 // tests must advance together; v8-only assertions do not apply to v7 releases.
-const transformTestBitstreamVersion = uint(7)
+const transformTestBitstreamVersion = uint(8)
 
 // transformTestCase holds data for a single test case for testTransformCorrectness.
 type transformTestCase struct {
@@ -1474,6 +1474,59 @@ func TestTextCodecMinBlockAndRoundTrip(t *testing.T) {
 
 	if !bytes.Equal(input, reverse) {
 		t.Fatalf("Text round-trip mismatch")
+	}
+}
+
+func TestLZPVersionedWireFormat(t *testing.T) {
+	input := make([]byte, 4096)
+	// Five literals, a distance-one match with extended length, then three literals.
+	legacy := append([]byte{0, 0, 0, 0, 0, 0xFC}, bytes.Repeat([]byte{0xFE}, 15)...)
+	legacy = append(legacy, 214, 0, 0, 0)
+
+	for _, version := range []uint{7, 8} {
+		t.Run(fmt.Sprintf("v%d", version), func(t *testing.T) {
+			ctx := map[string]any{"bsVersion": version}
+			codec, err := NewLZPCodecWithCtx(&ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			want := legacy
+			if version == 8 {
+				want = append([]byte{62}, legacy...)
+			}
+
+			encoded := make([]byte, codec.MaxEncodedLen(len(input)))
+			read, written, err := codec.Forward(input, encoded)
+			if err != nil || read != uint(len(input)) || !bytes.Equal(encoded[:written], want) {
+				t.Fatalf("forward: read=%d written=%d err=%v", read, written, err)
+			}
+
+			decoded := make([]byte, len(input))
+			read, written, err = codec.Inverse(want, decoded)
+			if err != nil || read != uint(len(want)) || written != uint(len(input)) || !bytes.Equal(decoded, input) {
+				t.Fatalf("inverse: read=%d written=%d err=%v", read, written, err)
+			}
+
+			headerSize := len(want) - len(legacy)
+			for _, cut := range []int{headerSize + 3, headerSize + 6, headerSize + 7} {
+				if _, _, err := codec.Inverse(want[:cut], decoded); err == nil {
+					t.Fatalf("accepted truncated input at %d", cut)
+				}
+			}
+		})
+	}
+
+	// A v8 stream with a two-byte minimum match and the reserved high bit set.
+	codec, err := NewLZPCodec()
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := []byte{0x80, 0, 0, 0, 0, 0, 0xFC, 6}
+	decoded := make([]byte, 13)
+	if _, written, err := codec.Inverse(stream, decoded); err != nil || written != 13 ||
+		!bytes.Equal(decoded, input[:13]) {
+		t.Fatalf("alternate minimum match: written=%d err=%v", written, err)
 	}
 }
 
