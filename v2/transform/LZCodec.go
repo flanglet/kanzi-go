@@ -16,6 +16,7 @@ limitations under the License.
 package transform
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -143,6 +144,7 @@ type LZXCodec struct {
 	mLenBuf   []byte
 	mBuf      []byte
 	tkBuf     []byte
+	litLenBuf []byte
 	extra     bool
 	ctx       *map[string]any
 	bsVersion uint
@@ -155,8 +157,9 @@ func NewLZXCodec() (*LZXCodec, error) {
 	this.mLenBuf = make([]byte, 0)
 	this.mBuf = make([]byte, 0)
 	this.tkBuf = make([]byte, 0)
+	this.litLenBuf = make([]byte, 0)
 	this.extra = false
-	this.bsVersion = 6
+	this.bsVersion = 8
 	return this, nil
 }
 
@@ -168,9 +171,10 @@ func NewLZXCodecWithCtx(ctx *map[string]any) (*LZXCodec, error) {
 	this.mLenBuf = make([]byte, 0)
 	this.mBuf = make([]byte, 0)
 	this.tkBuf = make([]byte, 0)
+	this.litLenBuf = make([]byte, 0)
 	this.extra = false
 	this.ctx = ctx
-	this.bsVersion = uint(6)
+	this.bsVersion = uint(8)
 
 	if ctx != nil {
 		if val, containsKey := (*ctx)["lz"]; containsKey {
@@ -263,8 +267,7 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 	// 2. Reserve the last 18 input bytes as a safe literal tail.
 	// 3. At each position:
 	//    - hash the current position;
-	//    - test the two repeat distances at srcIdx + 1;
-	//    - if no repeat match is found, test the latest hash candidate at srcIdx;
+	//    - test the repeat distances and hash candidates;
 	//    - optionally test matches at srcIdx + 1 and srcIdx + 2;
 	//    - extend the selected match backwards to reduce the literal run.
 	// 4. Emit the literal length, repeat or explicit distance, match length,
@@ -310,13 +313,24 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 		this.tkBuf = make([]byte, minBufSize)
 	}
 
+	if len(this.litLenBuf) < minBufSize {
+		this.litLenBuf = make([]byte, minBufSize)
+	}
+
+	splitLitLen := this.bsVersion >= 8
 	srcEnd := count - 16 - 2
 	maxDist := _LZX_MAX_DISTANCE2
-	dst[12] = 1
+	hdrIdx := 13
+
+	if splitLitLen {
+		hdrIdx = 17
+	}
+
+	dst[hdrIdx-1] = 1
 
 	if srcEnd < 4*_LZX_MAX_DISTANCE1 {
 		maxDist = _LZX_MAX_DISTANCE1
-		dst[12] = 0
+		dst[hdrIdx-1] = 0
 	}
 
 	minMatch := _LZX_MIN_MATCH4
@@ -338,14 +352,15 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 		}
 	}
 
-	// dst[12] = 0000MMMD (4 bits + 3 bits minMatch + 1 bit max distance)
-	dst[12] |= byte(((minMatch - 2) & 0x07) << 1) // minMatch in [2..9]
+	// dst[hdrIdx-1] = 0000MMMD (4 bits + 3 bits minMatch + 1 bit max distance)
+	dst[hdrIdx-1] |= byte(((minMatch - 2) & 0x07) << 1) // minMatch in [2..9]
 	srcIdx := 0
-	dstIdx := 13
+	dstIdx := hdrIdx
 	anchor := 0
 	mLenIdx := 0
 	mIdx := 0
 	tkIdx := 0
+	litLenIdx := 0
 	var repd = []int{count, count}
 	repdIdx := 0
 	srcInc := 0
@@ -355,13 +370,13 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 		word0 := binary.LittleEndian.Uint64(src[srcIdx:])
 		word1 := word0 >> 8
 		word2 := word1 >> 8
+		srcIdx1 := srcIdx + 1
+		minRef := max(srcIdx-maxDist, 0)
 		h0 := this.hashWord(word0)
 		ref0 := int(this.hashes[h0])
 		this.hashes[h0] = int32(srcIdx)
-		srcIdx1 := srcIdx + 1
 		maxMatch := min(srcEnd-srcIdx1, _LZX_MAX_MATCH)
 		ref := srcIdx1 - repd[repdIdx]
-		minRef := max(srcIdx-maxDist, 0)
 
 		// Check repd first
 		if ref > minRef && uint32(word1) == binary.LittleEndian.Uint32(src[ref:]) {
@@ -378,18 +393,17 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 			ref = ref0
 
 			if ref > minRef && uint32(word0) == binary.LittleEndian.Uint32(src[ref:]) {
-				if bestLen = findMatchLZX(src, srcIdx, ref, min(srcEnd-srcIdx, _LZX_MAX_MATCH)); bestLen >= minMatch {
-					goto checkNext
-				}
+				bestLen = findMatchLZX(src, srcIdx, ref, min(srcEnd-srcIdx, _LZX_MAX_MATCH))
 			}
 
-			srcIdx = srcIdx1 + (srcInc >> 6)
-			srcInc++
-			repdIdx = 0
-			continue
+			if bestLen < minMatch {
+				srcIdx = srcIdx1 + (srcInc >> 6)
+				srcInc++
+				repdIdx = 0
+				continue
+			}
 
-		checkNext:
-			if ref != srcIdx-repd[0] && ref != srcIdx-repd[1] {
+			if srcIdx-ref != repd[0] && srcIdx-ref != repd[1] {
 				// Check if better match at next position
 				h1 := this.hashWord(word1)
 				ref1 := int(this.hashes[h1])
@@ -406,18 +420,14 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 						srcIdx = srcIdx1
 					}
 				}
-				if this.extra == true {
-					// Check if better match at position+2
+
+				if this.extra {
 					srcIdx2 := srcIdx1 + 1
 					h2 := this.hashWord(word2)
 					ref2 := int(this.hashes[h2])
 					this.hashes[h2] = int32(srcIdx2)
-
-					// Find a match
 					if ref2 > minRef+2 && binary.LittleEndian.Uint32(src[srcIdx2+bestLen-3:]) == binary.LittleEndian.Uint32(src[ref2+bestLen-3:]) {
 						bestLen2 := findMatchLZX(src, srcIdx2, ref2, min(srcEnd-srcIdx2, _LZX_MAX_MATCH))
-
-						// Select best match
 						if bestLen2 >= bestLen {
 							ref = ref2
 							bestLen = bestLen2
@@ -445,8 +455,7 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 				ref--
 			} else {
 				srcIdx++
-				h1 := this.hashWord(word1)
-				this.hashes[h1] = int32(srcIdx)
+				this.hashes[this.hashWord(word1)] = int32(srcIdx)
 			}
 		}
 
@@ -526,7 +535,12 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 
 				this.tkBuf[tkIdx] = byte((7 << 5) | token)
 				tkIdx++
-				dstIdx += emitLengthLZ(dst[dstIdx:], litLen-7)
+
+				if splitLitLen {
+					litLenIdx += emitLengthLZ(this.litLenBuf[litLenIdx:], litLen-7)
+				} else {
+					dstIdx += emitLengthLZ(dst[dstIdx:], litLen-7)
+				}
 			} else {
 				this.tkBuf[tkIdx] = byte((litLen << 5) | token)
 				tkIdx++
@@ -544,38 +558,47 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 
 		// Fill this.hashes and update positions. The current position was already
 		// inserted above; sample four positions out of every eight (offsets
-		// 0, 3, 5, and 6; two even and two odd) to reduce hash-table work
+		// 1, 3, 5, and 7; two even and two odd) to reduce hash-table work
 		// while retaining coverage.
 		anchor = srcIdx + bestLen
-
 		hashIdx := srcIdx + 1
 
 		for hashIdx+6 < anchor {
 			this.hashes[this.hash(src[hashIdx:])] = int32(hashIdx)
-			this.hashes[this.hash(src[hashIdx+3:])] = int32(hashIdx + 3)
-			this.hashes[this.hash(src[hashIdx+5:])] = int32(hashIdx + 5)
+			this.hashes[this.hash(src[hashIdx+2:])] = int32(hashIdx + 2)
+			this.hashes[this.hash(src[hashIdx+4:])] = int32(hashIdx + 4)
 			this.hashes[this.hash(src[hashIdx+6:])] = int32(hashIdx + 6)
 			hashIdx += 8
 		}
 
 		this.hashes[this.hash(src[anchor-4:])] = int32(anchor - 4)
+		this.hashes[this.hash(src[anchor-3:])] = int32(anchor - 3)
 		this.hashes[this.hash(src[anchor-2:])] = int32(anchor - 2)
 		this.hashes[this.hash(src[anchor-1:])] = int32(anchor - 1)
-
 		srcIdx = anchor
 	}
 
 	// Emit last literals
 	litLen := count - anchor
+	litLenSlack := 0
 
-	if dstIdx+litLen+tkIdx+mIdx+mLenIdx >= count {
+	if litLen >= 7 {
+		litLenSlack = 4
+	}
+
+	if dstIdx+litLen+tkIdx+mIdx+mLenIdx+litLenIdx+litLenSlack >= count {
 		return uint(count), uint(dstIdx), errors.New("LZCodec forward transform skip: no compression")
 	}
 
 	if litLen >= 7 {
 		this.tkBuf[tkIdx] = byte(7 << 5)
 		tkIdx++
-		dstIdx += emitLengthLZ(dst[dstIdx:], litLen-7)
+
+		if splitLitLen {
+			litLenIdx += emitLengthLZ(this.litLenBuf[litLenIdx:], litLen-7)
+		} else {
+			dstIdx += emitLengthLZ(dst[dstIdx:], litLen-7)
+		}
 	} else {
 		this.tkBuf[tkIdx] = byte(litLen << 5)
 		tkIdx++
@@ -584,16 +607,30 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 	copy(dst[dstIdx:], src[anchor:anchor+litLen])
 	dstIdx += litLen
 
-	// Emit buffers: literals + tokens + matches
+	if dstIdx+tkIdx+mIdx+mLenIdx+litLenIdx >= count {
+		return uint(count), uint(dstIdx), errors.New("LZCodec forward transform skip: no compression")
+	}
+
+	// Emit buffers: literals + tokens + matches (+ mLen + litLen in bsVersion >= 8)
 	binary.LittleEndian.PutUint32(dst[0:], uint32(dstIdx))
 	binary.LittleEndian.PutUint32(dst[4:], uint32(tkIdx))
 	binary.LittleEndian.PutUint32(dst[8:], uint32(mIdx))
+
+	if splitLitLen {
+		binary.LittleEndian.PutUint32(dst[12:], uint32(mLenIdx))
+	}
+
 	copy(dst[dstIdx:], this.tkBuf[0:tkIdx])
 	dstIdx += tkIdx
 	copy(dst[dstIdx:], this.mBuf[0:mIdx])
 	dstIdx += mIdx
 	copy(dst[dstIdx:], this.mLenBuf[0:mLenIdx])
 	dstIdx += mLenIdx
+
+	if splitLitLen {
+		copy(dst[dstIdx:], this.litLenBuf[0:litLenIdx])
+		dstIdx += litLenIdx
+	}
 
 	if dstIdx > count-count/100 {
 		return uint(count), uint(dstIdx), errors.New("LZCodec forward transform skip: no compression")
@@ -641,7 +678,218 @@ func (this *LZXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		return this.inverseV6(src, dst)
 	}
 
-	return this.inverseV7(src, dst)
+	if this.bsVersion < 8 {
+		return this.inverseV7(src, dst)
+	}
+
+	return this.inverseV8(src, dst)
+}
+
+func (this *LZXCodec) inverseV8(src, dst []byte) (uint, uint, error) {
+	count := len(src)
+
+	if count < 17 {
+		return 0, 0, errors.New("LZCodec inverse transform failed: invalid data")
+	}
+
+	if (cap(src) < _LZ_READ_LENGTH_GUARD) || (count > cap(src)-_LZ_READ_LENGTH_GUARD) {
+		return 0, 0, errors.New("LZCodec inverse transform failed: input buffer has no guard bytes")
+	}
+
+	// Keep the logical count unchanged while exposing the caller-provided tail
+	// to readLengthLZ() and the direct distance read.
+	src = src[:count+_LZ_READ_LENGTH_GUARD]
+
+	tkIdx := int(binary.LittleEndian.Uint32(src[0:]))
+	tkLen := int(binary.LittleEndian.Uint32(src[4:]))
+	mLenB := int(binary.LittleEndian.Uint32(src[8:]))
+
+	if tkIdx < 17 || tkIdx > count || tkLen < 0 || tkLen > count-tkIdx || mLenB < 0 || mLenB > count-tkIdx-tkLen {
+		return 0, 0, errors.New("LZCodec inverse transform failed: invalid data")
+	}
+
+	rem := count - tkIdx - tkLen - mLenB
+	mLenLen := int(binary.LittleEndian.Uint32(src[12:]))
+
+	if mLenLen < 0 || mLenLen > rem {
+		return 0, 0, errors.New("LZCodec inverse transform failed: invalid data")
+	}
+
+	mIdx := tkIdx + tkLen
+	mLenIdx := mIdx + mLenB
+	litLenIdx := mLenIdx + mLenLen
+
+	tokenEnd := mIdx
+	matchEnd := mLenIdx
+	mLenEnd := litLenIdx
+
+	srcEnd := tkIdx - 13
+	litEnd := tkIdx
+	dstLimit := len(dst)
+	mFlag := int(src[16]) & 0x01
+	dstEnd := len(dst) - 16
+	maxDist := _LZX_MAX_DISTANCE2
+
+	if mFlag == 0 {
+		maxDist = _LZX_MAX_DISTANCE1
+	}
+
+	minMatch := ((int(src[16]) >> 1) & 0x07) + 2
+	srcIdx := 17
+	dstIdx := 0
+	repd0 := count
+	repd1 := count
+	distBias := [4]uint32{0, 1, 257, 65793}
+
+	for {
+		if tkIdx >= tokenEnd {
+			return uint(srcIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid data")
+		}
+
+		token := int(src[tkIdx])
+		tkIdx++
+
+		// Get match length and distance
+		var mLen, dist int
+		f := token & 0x18
+
+		if f == 0 {
+			// Repetition distance, read mLen fully outside of token
+			mLen = token & 0x03
+
+			if mLen == 3 {
+				if mLenIdx >= mLenEnd {
+					return uint(mIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid match length")
+				}
+
+				ml, mlIdx := readLengthLZ(src[mLenIdx:])
+
+				if mlIdx > mLenEnd-mLenIdx {
+					return uint(mIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid match length")
+				}
+
+				mLen += (minMatch + ml)
+				mLenIdx += mlIdx
+			} else {
+				mLen += minMatch
+			}
+
+			if token&0x04 == 0 {
+				dist = repd0
+			} else {
+				dist = repd1
+			}
+		} else {
+			// Read mLen remainder (if any) outside of token
+			mLen = token & 0x07
+
+			if mLen == 7 {
+				if mLenIdx >= mLenEnd {
+					return uint(mIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid match length")
+				}
+
+				ml, mlIdx := readLengthLZ(src[mLenIdx:])
+
+				if mlIdx > mLenEnd-mLenIdx {
+					return uint(mIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid match length")
+				}
+
+				mLen += (minMatch + ml)
+				mLenIdx += mlIdx
+			} else {
+				mLen += minMatch
+			}
+
+			width := (token >> 3) & 3
+
+			if width > matchEnd-mIdx {
+				return uint(mIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid distance")
+			}
+
+			value := binary.BigEndian.Uint32(src[mIdx:])
+			dist = int((value >> uint(32-(token&0x18))) + distBias[width])
+			mIdx += width
+		}
+
+		if token >= 32 {
+			// Get literal length
+			var litLen int
+
+			if token >= 0xE0 {
+				if litLenIdx >= count {
+					return uint(srcIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid literal length")
+				}
+
+				ll, llIdx := readLengthLZ(src[litLenIdx:])
+
+				if llIdx > count-litLenIdx {
+					return uint(srcIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid literal length")
+				}
+
+				litLen = 7 + ll
+				litLenIdx += llIdx
+			} else {
+				litLen = token >> 5
+			}
+
+			if litLen > dstLimit-dstIdx || litLen > litEnd-srcIdx {
+				return uint(srcIdx), uint(dstIdx), errors.New("LZCodec inverse transform failed: invalid literal length")
+			}
+
+			// Emit literals
+			if dstIdx+litLen >= dstEnd {
+				copy(dst[dstIdx:], src[srcIdx:srcIdx+litLen])
+			} else {
+				emitLiteralsLZ(src[srcIdx:srcIdx+litLen], dst[dstIdx:])
+			}
+
+			srcIdx += litLen
+			dstIdx += litLen
+
+			if srcIdx >= srcEnd {
+				break
+			}
+		}
+
+		repd1 = repd0
+		repd0 = dist
+		mEnd := dstIdx + mLen
+		ref := dstIdx - dist
+
+		// Sanity check
+		if ref < 0 || dist > maxDist || mEnd > dstEnd {
+			return uint(srcIdx), uint(dstIdx), fmt.Errorf("LZCodec: invalid distance decoded: %d", dist)
+		}
+
+		// Copy match
+		if dist >= 16 {
+			for {
+				// The decoder reserves trailing padding for this 16-byte copy,
+				// which may write up to 15 bytes past mEnd.
+				copy(dst[dstIdx:], dst[ref:ref+16])
+				ref += 16
+				dstIdx += 16
+
+				if dstIdx >= mEnd {
+					break
+				}
+			}
+		} else {
+			for i := 0; i < mLen; i++ {
+				dst[dstIdx+i] = dst[ref+i]
+			}
+		}
+
+		dstIdx = mEnd
+	}
+
+	var err error
+
+	if srcIdx != litEnd || tkIdx != tokenEnd || mIdx != matchEnd || mLenIdx != mLenEnd || litLenIdx != count {
+		err = errors.New("LZCodec inverse transform failed")
+	}
+
+	return uint(mIdx), uint(dstIdx), err
 }
 
 func (this *LZXCodec) inverseV7(src, dst []byte) (uint, uint, error) {
@@ -1200,24 +1448,25 @@ func (this LZXCodec) MaxEncodedLen(srcLen int) int {
 
 // LZPCodec an implementation of the Lempel Ziv Predict algorithm
 type LZPCodec struct {
-	hashes       []int32
-	isBsVersion3 bool
+	hashes            []int32
+	isBsVersion3      bool
+	hasMinMatchHeader bool
 }
 
-// NewLZPCodec creates a new instance of LZXCodec
+// NewLZPCodec creates a new instance of LZPCodec
 func NewLZPCodec() (*LZPCodec, error) {
 	this := &LZPCodec{}
 	this.hashes = make([]int32, 0)
-	this.isBsVersion3 = false
+	this.hasMinMatchHeader = true
 	return this, nil
 }
 
-// NewLZPCodecWithCtx creates a new instance of LZXCodec using a
+// NewLZPCodecWithCtx creates a new instance of LZPCodec using a
 // configuration map as parameter.
 func NewLZPCodecWithCtx(ctx *map[string]any) (*LZPCodec, error) {
 	this := &LZPCodec{}
 	this.hashes = make([]int32, 0)
-	bsVersion := uint(4)
+	bsVersion := uint(8)
 
 	if ctx != nil {
 		if val, containsKey := (*ctx)["bsVersion"]; containsKey {
@@ -1231,6 +1480,7 @@ func NewLZPCodecWithCtx(ctx *map[string]any) (*LZPCodec, error) {
 	}
 
 	this.isBsVersion3 = bsVersion < 4
+	this.hasMinMatchHeader = bsVersion >= 8
 	return this, nil
 }
 
@@ -1262,13 +1512,15 @@ func (this *LZPCodec) Forward(src, dst []byte) (uint, uint, error) {
 		clear(this.hashes)
 	}
 
-	dst[0] = src[0]
-	dst[1] = src[1]
-	dst[2] = src[2]
-	dst[3] = src[3]
+	dstIdx := 0
+
+	dst[dstIdx] = byte((_LZP_MIN_MATCH64 - 2) & 0x7F)
+	dstIdx++
+
+	copy(dst[dstIdx:], src[:4])
+	dstIdx += 4
 	ctx := binary.LittleEndian.Uint32(src)
 	srcIdx := 4
-	dstIdx := 4
 
 	for (srcIdx < srcEnd-_LZP_MIN_MATCH64) && (dstIdx < dstEnd) {
 		h := (_LZP_HASH_SEED * ctx) >> _LZP_HASH_SHIFT
@@ -1276,9 +1528,13 @@ func (this *LZPCodec) Forward(src, dst []byte) (uint, uint, error) {
 		this.hashes[h] = int32(srcIdx)
 		bestLen := 0
 
-		// Find a match
-		if ref != 0 && binary.LittleEndian.Uint64(src[srcIdx+_LZP_MIN_MATCH64-8:]) == binary.LittleEndian.Uint64(src[ref+_LZP_MIN_MATCH64-8:]) {
-			bestLen = this.findMatch(src, srcIdx, ref, srcEnd-srcIdx)
+		// Check the last word of the minimum match before the remaining bytes.
+		const prefix = _LZP_MIN_MATCH64 - 8
+		if ref != 0 &&
+			binary.LittleEndian.Uint64(src[srcIdx+prefix:]) == binary.LittleEndian.Uint64(src[ref+prefix:]) &&
+			bytes.Equal(src[srcIdx:srcIdx+prefix], src[ref:ref+prefix]) {
+			bestLen = _LZP_MIN_MATCH64 + this.findMatch(src, srcIdx+_LZP_MIN_MATCH64,
+				ref+_LZP_MIN_MATCH64, srcEnd-srcIdx-_LZP_MIN_MATCH64)
 		}
 
 		// No good match ?
@@ -1359,7 +1615,13 @@ func (this *LZPCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		return 0, 0, nil
 	}
 
-	if len(src) < 4 {
+	headerSize := 0
+
+	if this.hasMinMatchHeader {
+		headerSize = 1
+	}
+
+	if len(src) < headerSize+4 {
 		return 0, 0, errors.New("LZP inverse transform failed: block too small")
 	}
 
@@ -1375,26 +1637,60 @@ func (this *LZPCodec) Inverse(src, dst []byte) (uint, uint, error) {
 
 	srcEnd := len(src)
 	dstEnd := len(dst)
-	dst[0] = src[0]
-	dst[1] = src[1]
-	dst[2] = src[2]
-	dst[3] = src[3]
-	ctx := binary.LittleEndian.Uint32(dst[:])
-	srcIdx := 4
-	dstIdx := 4
-	res := true
-	var minMatch int
+	minMatch := _LZP_MIN_MATCH64
 
-	if this.isBsVersion3 {
+	if headerSize != 0 {
+		minMatch = int(src[0]&0x7F) + 2
+	} else if this.isBsVersion3 {
 		minMatch = _LZP_MIN_MATCH96
-	} else {
-		minMatch = _LZP_MIN_MATCH64
 	}
 
+	srcIdx := headerSize + 4
+	copy(dst, src[headerSize:srcIdx])
+	ctx := binary.LittleEndian.Uint32(dst)
+	dstIdx := 4
+	res := true
+
+	hashes := this.hashes
+
 	for srcIdx < srcEnd {
+		// Fast path: process 8 ordinary literals at a time when no byte is _LZP_MATCH_FLAG.
+		for srcIdx+8 <= srcEnd && dstIdx+8 <= dstEnd {
+			w := binary.LittleEndian.Uint64(src[srcIdx:])
+			x := w ^ 0xFCFCFCFCFCFCFCFC
+
+			if ((x - 0x0101010101010101) & ^x & 0x8080808080808080) != 0 {
+				break
+			}
+
+			binary.LittleEndian.PutUint64(dst[dstIdx:], w)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx)
+			ctx = (ctx << 8) | uint32(w&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 1)
+			ctx = (ctx << 8) | uint32((w>>8)&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 2)
+			ctx = (ctx << 8) | uint32((w>>16)&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 3)
+			ctx = (ctx << 8) | uint32((w>>24)&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 4)
+			ctx = (ctx << 8) | uint32((w>>32)&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 5)
+			ctx = (ctx << 8) | uint32((w>>40)&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 6)
+			ctx = (ctx << 8) | uint32((w>>48)&0xFF)
+			hashes[(_LZP_HASH_SEED*ctx)>>_LZP_HASH_SHIFT] = int32(dstIdx + 7)
+			ctx = (ctx << 8) | uint32(w>>56)
+			srcIdx += 8
+			dstIdx += 8
+		}
+
+		if srcIdx >= srcEnd {
+			break
+		}
+
 		h := (_LZP_HASH_SEED * ctx) >> _LZP_HASH_SHIFT
-		ref := int(this.hashes[h])
-		this.hashes[h] = int32(dstIdx)
+		ref := int(hashes[h])
+		hashes[h] = int32(dstIdx)
 
 		if src[srcIdx] != _LZP_MATCH_FLAG || ref == 0 {
 			if dstIdx >= dstEnd {
@@ -1426,7 +1722,7 @@ func (this *LZPCodec) Inverse(src, dst []byte) (uint, uint, error) {
 			continue
 		}
 
-		mLen := minMatch
+		mLen := uint64(minMatch)
 
 		if src[srcIdx] == 0xFE {
 			for srcIdx < srcEnd && src[srcIdx] == 0xFE {
@@ -1440,24 +1736,25 @@ func (this *LZPCodec) Inverse(src, dst []byte) (uint, uint, error) {
 			}
 		}
 
-		mLen += int(src[srcIdx])
+		mLen += uint64(src[srcIdx])
 		srcIdx++
-		mEnd := dstIdx + mLen
 
-		if mEnd > dstEnd {
+		if mLen > uint64(dstEnd-dstIdx) {
 			res = false
 			break
 		}
 
-		if ref+mLen < dstIdx {
-			copy(dst[dstIdx:], dst[ref:ref+mLen])
+		matchLen := int(mLen)
+
+		if matchLen <= dstIdx-ref {
+			copy(dst[dstIdx:], dst[ref:ref+matchLen])
 		} else {
-			for i := 0; i < mLen; i++ {
+			for i := 0; i < matchLen; i++ {
 				dst[dstIdx+i] = dst[ref+i]
 			}
 		}
 
-		dstIdx += mLen
+		dstIdx += matchLen
 		ctx = binary.LittleEndian.Uint32(dst[dstIdx-4:])
 	}
 

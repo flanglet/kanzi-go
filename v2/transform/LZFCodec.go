@@ -374,10 +374,23 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		}
 
 		anchor = pos + length
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[pos+2:]), hashShift)] = int32(pos + 2)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[pos+4:]), hashShift)] = int32(pos + 4)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-4:]), hashShift)] = int32(anchor - 4)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-3:]), hashShift)] = int32(anchor - 3)
+
+		startWord := binary.LittleEndian.Uint64(src[pos+2:])
+		this.hashes[hashLZF(startWord, hashShift)] = int32(pos + 2)
+		this.hashes[hashLZF(startWord>>8, hashShift)] = int32(pos + 3)
+		this.hashes[hashLZF(startWord>>16, hashShift)] = int32(pos + 4)
+
+		if length > 10 {
+			step := 6 + (length >> 5)
+			for p := pos + 6; p < anchor-4; p += step {
+				this.hashes[hashLZF(binary.LittleEndian.Uint64(src[p:]), hashShift)] = int32(p)
+			}
+		}
+
+		tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
+		this.hashes[hashLZF(tailWord, hashShift)] = int32(anchor - 4)
+		this.hashes[hashLZF(tailWord>>8, hashShift)] = int32(anchor - 3)
+		this.hashes[hashLZF(tailWord>>16, hashShift)] = int32(anchor - 2)
 		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-1:]), hashShift)] = int32(anchor - 1)
 		pos = anchor
 		repeat = distance
