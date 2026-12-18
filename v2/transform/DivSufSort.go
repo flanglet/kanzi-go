@@ -19,8 +19,9 @@ import "bytes"
 
 const (
 	_SS_INSERTIONSORT_THRESHOLD = int32(16)
+	_SS_RADIXSORT_THRESHOLD     = int32(24)
 	_SS_BLOCKSIZE               = int32(8192)
-	_SS_MISORT_STACKSIZE        = int32(16)
+	_SS_MISORT_STACKSIZE        = int32(4096)
 	_SS_SMERGE_STACKSIZE        = int32(32)
 	_TR_STACKSIZE               = int32(64)
 	_TR_INSERTIONSORT_THRESHOLD = int32(16)
@@ -71,6 +72,8 @@ type DivSufSort struct {
 	mergestack *stack
 	bucketA    [256]int32
 	bucketB    [65536]int32
+	ssTmp      [8192]int32
+	ssKeys     [8192]byte
 }
 
 // NewDivSufSort creates a new instance of DivSufSort
@@ -1362,6 +1365,115 @@ func (this *DivSufSort) ssMultiKeyIntroSort(pa, first, last, depth int32) {
 		// to be positive or zero (not in a pattern like this.buffer[xyz-1]) !!!
 		buf1 := this.buffer[idx:len(this.buffer)]
 		buf2 := this.sa[pa:len(this.sa)]
+
+		// 1-pass MSD radix sort for partitions >= _SS_RADIXSORT_THRESHOLD
+		if limit > 0 && last-first >= _SS_RADIXSORT_THRESHOLD && last-first <= _SS_BLOCKSIZE &&
+			this.ssStack.size()+256 < _SS_MISORT_STACKSIZE {
+			n := int(last - first)
+			sa := this.sa[first:last]
+			var counts [256]uint16
+			prevByte := this.buffer[idx+buf2[sa[0]]-1]
+			minC := byte(255)
+			maxC := byte(0)
+
+			for i := 0; i < n; i++ {
+				k := buf1[buf2[sa[i]]]
+				this.ssKeys[i] = k
+				counts[k]++
+
+				if k < minC {
+					minC = k
+				}
+
+				if k > maxC {
+					maxC = k
+				}
+			}
+
+			if minC == maxC {
+				if prevByte < minC {
+					first = this.ssPartition(pa, first, last, depth)
+					limit = ssIlg(last - first)
+				} else {
+					limit++
+				}
+
+				depth++
+				continue
+			}
+
+			var pos [256]uint16
+			sum := uint16(0)
+
+			for c := int(minC); c <= int(maxC); c++ {
+				pos[c] = sum
+				sum += counts[c]
+			}
+
+			for i := 0; i < n; i++ {
+				k := this.ssKeys[i]
+				this.ssTmp[pos[k]] = sa[i]
+				pos[k]++
+			}
+
+			copy(sa, this.ssTmp[:n])
+
+			cur := first
+			maxStart := int32(-1)
+			maxEnd := int32(-1)
+			maxLen := int32(0)
+
+			for c := int(minC); c <= int(maxC); c++ {
+				cnt := int32(counts[c])
+
+				if cnt > 1 {
+					bStart := cur
+					bEnd := cur + cnt
+
+					if int(prevByte) < c {
+						bStart = this.ssPartition(pa, bStart, bEnd, depth)
+					}
+
+					bLen := bEnd - bStart
+
+					if bLen > 1 {
+						if bLen > maxLen {
+							if maxLen > 1 {
+								this.ssStack.push(maxStart, maxEnd, depth+1, ssIlg(maxLen), 0)
+							}
+
+							maxStart = bStart
+							maxEnd = bEnd
+							maxLen = bLen
+						} else {
+							this.ssStack.push(bStart, bEnd, depth+1, ssIlg(bLen), 0)
+						}
+					}
+				}
+
+				cur += cnt
+			}
+
+			if maxLen > 1 {
+				first = maxStart
+				last = maxEnd
+				depth++
+				limit = ssIlg(maxLen)
+			} else {
+				se := this.ssStack.pop()
+
+				if se == nil {
+					return
+				}
+
+				first = se.a
+				last = se.b
+				depth = se.c
+				limit = se.d
+			}
+
+			continue
+		}
 
 		if limit == 0 {
 			this.ssHeapSort(idx, pa, first, last-first)
