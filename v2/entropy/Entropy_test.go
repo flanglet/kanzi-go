@@ -593,7 +593,7 @@ func TestFPAQCodecSpecificPatterns(t *testing.T) {
 				t.Fatalf("Failed to create OutputBitStream: %v", err)
 			}
 
-			encoder := getEncoder("FPAQ", obs)
+			encoder := getEncoder("FPAQ", obs, 8)
 			if encoder == nil {
 				t.Fatalf("Cannot create FPAQ encoder")
 			}
@@ -631,7 +631,7 @@ func TestFPAQCodecSpecificPatterns(t *testing.T) {
 				t.Fatalf("Failed to create InputBitStream for FPAQ: %v", err)
 			}
 
-			decoder := getDecoder("FPAQ", ibs)
+			decoder := getDecoder("FPAQ", ibs, 8)
 			if decoder == nil {
 				t.Fatalf("Cannot create FPAQ decoder")
 			}
@@ -675,7 +675,7 @@ func TestFPAQZeroDeclaredSize(t *testing.T) {
 		t.Fatalf("Failed to create OutputBitStream: %v", err)
 	}
 
-	encoder := getEncoder("FPAQ", obs)
+	encoder := getEncoder("FPAQ", obs, 8)
 
 	if encoder == nil {
 		t.Fatal("Cannot create FPAQ encoder")
@@ -719,7 +719,7 @@ func TestFPAQZeroDeclaredSize(t *testing.T) {
 		t.Fatalf("Failed to create InputBitStream for FPAQ: %v", err)
 	}
 
-	decoder := getDecoder("FPAQ", ibs)
+	decoder := getDecoder("FPAQ", ibs, 8)
 
 	if decoder == nil {
 		t.Fatal("Cannot create FPAQ decoder")
@@ -1341,7 +1341,12 @@ func testEntropyVersionCorrectness(codecName string, version uint, verbose bool)
 			fmt.Printf("\nDecoded: \n")
 		}
 		ibs, _ := bitstream.NewDefaultInputBitStream(bs, 16384)
-		ed := getDecoder(codecName, ibs, version)
+		decodeVersion := version
+		if codecName == "FPAQ" {
+			// Even legacy encoder contexts must produce version 8 payloads.
+			decodeVersion = 8
+		}
+		ed := getDecoder(codecName, ibs, decodeVersion)
 
 		if ed == nil {
 			return errors.New("Cannot create entropy decoder")
