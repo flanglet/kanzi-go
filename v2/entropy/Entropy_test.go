@@ -885,7 +885,7 @@ func TestTPAQCodecSpecificPatterns(t *testing.T) {
 				t.Fatalf("Failed to create OutputBitStream: %v", err)
 			}
 
-			encoder := getEncoder("TPAQ", obs)
+			encoder := getEncoder("TPAQ", obs, 8)
 			if encoder == nil {
 				t.Fatalf("Cannot create TPAQ encoder")
 			}
@@ -923,7 +923,7 @@ func TestTPAQCodecSpecificPatterns(t *testing.T) {
 				t.Fatalf("Failed to create InputBitStream for TPAQ: %v", err)
 			}
 
-			decoder := getDecoder("TPAQ", ibs)
+			decoder := getDecoder("TPAQ", ibs, 8)
 			if decoder == nil {
 				t.Fatalf("Cannot create TPAQ decoder")
 			}
@@ -960,6 +960,82 @@ func TestANS0(t *testing.T) {
 func TestANS1(t *testing.T) {
 	if err := testEntropyCorrectness("ANS1", testing.Verbose()); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestANS1PackedThenFallback(t *testing.T) {
+	const packedSize = 1 << 20
+	const tailSize = 4099
+	const marker = 0x12345678
+	const unusedContext = 255
+	// ANS1 scales the constructor's base chunk size by 256.
+	const baseChunkSize = packedSize >> 8
+
+	input := make([]byte, packedSize+tailSize)
+	rng := rand.New(rand.NewSource(127))
+
+	// The two chunks use disjoint sets of nonzero contexts.
+	for i := range input[:packedSize] {
+		input[i] = byte(128 + rng.Intn(64))
+	}
+
+	for i := packedSize; i < len(input); i++ {
+		input[i] = byte(1 + rng.Intn(17))
+	}
+
+	buffer := internal.NewBufferStream()
+	obs, err := bitstream.NewDefaultOutputBitStream(buffer, 16384)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	enc, err := NewANSRangeEncoder(obs, 1, baseChunkSize, 12)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := enc.Write(input); err != nil || n != len(input) {
+		t.Fatalf("encode returned (%d, %v), want %d bytes", n, err, len(input))
+	}
+
+	obs.WriteBits(marker, 32)
+
+	if err := obs.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	ibs, err := bitstream.NewDefaultInputBitStream(buffer, 16384)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer ibs.Close()
+	dec, err := NewANSRangeDecoder(ibs, 1, baseChunkSize)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	decoded := make([]byte, len(input))
+
+	if n, err := dec.Read(decoded); err != nil || n != len(input) {
+		t.Fatalf("decode returned (%d, %v), want %d bytes", n, err, len(input))
+	}
+
+	if !bytes.Equal(input, decoded) {
+		t.Fatal("ANS1 output differs across the packed/fallback chunk boundary")
+	}
+
+	if len(dec.packedEmptyContexts) != 256 || !dec.packedEmptyContexts[unusedContext] ||
+		!dec.emptyContexts[unusedContext] || dec.symbols[unusedContext<<8].freq != (1<<11)-1 {
+		t.Fatal("both table representations must initialize the unused context independently")
+	}
+
+	if got := ibs.ReadBits(32); got != marker {
+		t.Fatalf("marker after ANS1 payload: got %#x, want %#x", got, marker)
 	}
 }
 
@@ -1067,15 +1143,19 @@ func TestCM(t *testing.T) {
 	}
 }
 func TestTPAQ(t *testing.T) {
-	if err := testEntropyCorrectness("TPAQ", testing.Verbose()); err != nil {
+	// TPAQEncoder always emits the v8 payload header bit; v6/v7 decoding is covered by TestDecodeReferenceStreams.
+	if err := testEntropyVersionCorrectness("TPAQ", 8, testing.Verbose()); err != nil {
 		t.Error(err)
 	}
 }
 
-func getEncoder(name string, obs kanzi.OutputBitStream) kanzi.EntropyEncoder {
+func getEncoder(name string, obs kanzi.OutputBitStream, versions ...uint) kanzi.EntropyEncoder {
 	ctx := make(map[string]any)
 	ctx["entropy"] = name
 	ctx["bsVersion"] = uint(6)
+	if len(versions) != 0 {
+		ctx["bsVersion"] = versions[0]
+	}
 	eType, _ := GetType(name)
 
 	res, err := NewEntropyEncoder(obs, ctx, eType)
@@ -1087,10 +1167,13 @@ func getEncoder(name string, obs kanzi.OutputBitStream) kanzi.EntropyEncoder {
 	return res
 }
 
-func getDecoder(name string, ibs kanzi.InputBitStream) kanzi.EntropyDecoder {
+func getDecoder(name string, ibs kanzi.InputBitStream, versions ...uint) kanzi.EntropyDecoder {
 	ctx := make(map[string]any)
 	ctx["entropy"] = name
 	ctx["bsVersion"] = uint(6)
+	if len(versions) != 0 {
+		ctx["bsVersion"] = versions[0]
+	}
 	eType, _ := GetType(name)
 
 	res, err := NewEntropyDecoder(ibs, ctx, eType)
@@ -1102,10 +1185,17 @@ func getDecoder(name string, ibs kanzi.InputBitStream) kanzi.EntropyDecoder {
 	return res
 }
 
-func testEntropyCorrectness(codecName string, verbose bool) error { // Renamed 'name' to 'codecName' for clarity
-	if verbose {
-		fmt.Printf("\n=== Testing %v ===\n", codecName)
+func testEntropyCorrectness(codecName string, verbose bool) error {
+	for _, version := range []uint{6, 7, 8} {
+		if err := testEntropyVersionCorrectness(codecName, version, verbose); err != nil {
+			return fmt.Errorf("%s v%d seed=0x454E5452: %w", codecName, version, err)
+		}
 	}
+	return nil
+}
+
+func testEntropyVersionCorrectness(codecName string, version uint, verbose bool) error {
+	rng := rand.New(rand.NewSource(0x454E5452))
 
 	type entropyTestCase struct {
 		name  string
@@ -1124,7 +1214,7 @@ func testEntropyCorrectness(codecName string, verbose bool) error { // Renamed '
 			randRange = 1
 		}
 		for i := range data {
-			data[i] = byte(baseVal + rand.Intn(randRange))
+			data[i] = byte(baseVal + rng.Intn(randRange))
 		}
 		return data
 	}
@@ -1192,7 +1282,7 @@ func testEntropyCorrectness(codecName string, verbose bool) error { // Renamed '
 		{name: "random_data_4096_bytes", input: func() []byte {
 			v := make([]byte, 4096)
 			for i := 0; i < 4096; i++ {
-				v[i] = byte(rand.Intn(256))
+				v[i] = byte(rng.Intn(256))
 			}
 			return v
 		}(), ii: 24},
@@ -1232,15 +1322,14 @@ func testEntropyCorrectness(codecName string, verbose bool) error { // Renamed '
 		//dbgbs.ShowByte(true)
 		//dbgbs.Mark(true)
 		//ec := getEncoder(codecName, dbgbs)
-		ec := getEncoder(codecName, obs)
+		ec := getEncoder(codecName, obs, version)
 
 		if ec == nil {
 			return errors.New("Cannot create entropy encoder")
 		}
 
-		if _, err := ec.Write(values); err != nil {
-			fmt.Printf("Error during encoding: %s", err)
-			return err
+		if n, err := ec.Write(values); err != nil || n != len(values) {
+			return fmt.Errorf("encode returned (%d, %v), want (%d, nil)", n, err, len(values))
 		}
 
 		ec.Dispose()
@@ -1252,7 +1341,7 @@ func testEntropyCorrectness(codecName string, verbose bool) error { // Renamed '
 			fmt.Printf("\nDecoded: \n")
 		}
 		ibs, _ := bitstream.NewDefaultInputBitStream(bs, 16384)
-		ed := getDecoder(codecName, ibs)
+		ed := getDecoder(codecName, ibs, version)
 
 		if ed == nil {
 			return errors.New("Cannot create entropy decoder")
@@ -1266,8 +1355,8 @@ func testEntropyCorrectness(codecName string, verbose bool) error { // Renamed '
 		// The core idea is that encoding an empty slice and then decoding it
 		// should result in an empty slice.
 		if len(values) > 0 {
-			if _, err := ed.Read(values2); err != nil {
-				return fmt.Errorf("Error during decoding: %s", err)
+			if n, err := ed.Read(values2); err != nil || n != len(values2) {
+				return fmt.Errorf("decode returned (%d, %v), want (%d, nil)", n, err, len(values2))
 			}
 		} else if len(values2) != 0 {
 			// If input was empty, values2 should also be empty.

@@ -96,19 +96,33 @@ func newLogisticAdaptiveProbMap(n, rate uint) (*LogisticAdaptiveProbMap, error) 
 	return this, nil
 }
 
-// get returns improved prediction given current bit, prediction and context
+// Get returns improved prediction given current bit, prediction and context
 func (this *LogisticAdaptiveProbMap) Get(bit int, pr int, ctx int) int {
+	return this.updateAndGet(bit, internal.STRETCH[pr], ctx)
+}
+
+// GetLogit returns improved prediction given current bit, stretched logit prediction and context
+func (this *LogisticAdaptiveProbMap) GetLogit(bit int, logit int, ctx int) int {
+	if logit < -2047 {
+		logit = -2047
+	} else if logit > 2047 {
+		logit = 2047
+	}
+
+	return this.updateAndGet(bit, logit, ctx)
+}
+
+func (this *LogisticAdaptiveProbMap) updateAndGet(bit int, logit int, ctx int) int {
 	// Update probability based on error and learning rate
 	g := this.gradient[bit]
 	this.data[this.index+1] += uint16((g - int(this.data[this.index+1])) >> this.rate)
 	this.data[this.index] += uint16((g - int(this.data[this.index])) >> this.rate)
-	pr = internal.STRETCH[pr]
 
 	// Find index: 33*ctx + quantized prediction in [0..32]
-	this.index = ((pr + 2048) >> 7) + 33*ctx
+	this.index = ((logit + 2048) >> 7) + 33*ctx
 
 	// Return interpolated probability
-	w := pr & 127
+	w := logit & 127
 	return (int(this.data[this.index+1])*w + int(this.data[this.index])*(128-w)) >> 11
 }
 
