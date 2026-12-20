@@ -29,8 +29,23 @@ const (
 	_TPAQ_MASK_0_24 = uint64(0x0000000000FFFFFF)
 	_TPAQ_MASK_0_32 = uint64(0x00000000FFFFFFFF)
 	_TPAQ_MAX_BLOCK = 1 << 30
-	_TPAQ_MAX_CHUNK = 1 << 26
 )
+
+// Shared by TPAQEncoder and TPAQDecoder so chunk boundaries cannot diverge.
+func tpaqChunkLength(count int) int {
+	const maxChunkSize = 1 << 26
+	length := max(count, 64)
+
+	if length >= maxChunkSize {
+		if length/8 < maxChunkSize {
+			return count >> 3
+		}
+
+		return count >> 4
+	}
+
+	return length
+}
 
 func growTPAQBuffer(buf []byte, required int, minGrow int) []byte {
 	if len(buf) >= required {
@@ -76,17 +91,23 @@ type TPAQEncoder struct {
 
 // NewTPAQEncoder creates a TPAQEncoder using the context's entropy name to select TPAQ/TPAQX.
 func NewTPAQEncoder(bs kanzi.OutputBitStream, ctx *map[string]any) (*TPAQEncoder, error) {
+	return NewTPAQEncoderWithByteBypass(bs, ctx, false)
+}
+
+// NewTPAQEncoderWithByteBypass selects byte bypass explicitly for TPAQ or TPAQX.
+func NewTPAQEncoderWithByteBypass(bs kanzi.OutputBitStream, ctx *map[string]any,
+	byteBypass bool) (*TPAQEncoder, error) {
 	extra, err := resolveTPAQExtra(ctx)
 
 	if err != nil {
 		return nil, err
 	}
 
-	return newTPAQEncoderWithMode(bs, ctx, extra, false)
+	return newTPAQEncoderWithMode(bs, ctx, extra, byteBypass)
 }
 
 func newTPAQEncoderWithMode(bs kanzi.OutputBitStream, ctx *map[string]any,
-	extra bool, defaultByteBypass bool) (*TPAQEncoder, error) {
+	extra, byteBypass bool) (*TPAQEncoder, error) {
 	if bs == nil {
 		return nil, errors.New("TPAQ codec: Invalid null bitstream parameter")
 	}
@@ -95,20 +116,6 @@ func newTPAQEncoderWithMode(bs kanzi.OutputBitStream, ctx *map[string]any,
 
 	if err != nil {
 		return nil, err
-	}
-
-	byteBypass := defaultByteBypass
-
-	if ctx != nil {
-		if val, containsKey := (*ctx)["tpaqByteBypass"]; containsKey {
-			flag, ok := val.(uint)
-
-			if ok == false {
-				return nil, fmt.Errorf("TPAQ codec: invalid tpaqByteBypass parameter type")
-			}
-
-			byteBypass = flag != 0
-		}
 	}
 
 	this := &TPAQEncoder{
@@ -144,15 +151,7 @@ func (this *TPAQEncoder) Write(block []byte) (int, error) {
 
 	startChunk := 0
 	end := count
-	length := max(count, 64)
-
-	if length >= _TPAQ_MAX_CHUNK {
-		if length/8 < _TPAQ_MAX_CHUNK {
-			length = count >> 3
-		} else {
-			length = count >> 4
-		}
-	}
+	length := tpaqChunkLength(count)
 
 	extra := max(length>>3, min(length, 1<<16))
 	bufSize := length + extra
@@ -384,15 +383,7 @@ func (this *TPAQDecoder) Read(block []byte) (int, error) {
 
 	startChunk := 0
 	end := count
-	length := max(count, 64)
-
-	if length >= _TPAQ_MAX_CHUNK {
-		if length/8 < _TPAQ_MAX_CHUNK {
-			length = count >> 3
-		} else {
-			length = count >> 4
-		}
-	}
+	length := tpaqChunkLength(count)
 
 	this.buffer = growTPAQBuffer(this.buffer, length+(length>>3), 1<<20)
 

@@ -108,13 +108,21 @@ func NewEntropyEncoder(obs kanzi.OutputBitStream, ctx map[string]any,
 	case CM_TYPE:
 		return NewCMEntropyEncoderWithCtx(obs, &ctx)
 
-	case TPAQ_TYPE:
-		// Enable byte bypass by default for regular TPAQ
-		return newTPAQEncoderWithMode(obs, &ctx, false, true)
+	case TPAQ_TYPE, TPAQX_TYPE:
+		extra := entropyType == TPAQX_TYPE
+		byteBypass := !extra
 
-	case TPAQX_TYPE:
-		// Leave byte bypass disabled by default for TPAQX
-		return newTPAQEncoderWithMode(obs, &ctx, true, false)
+		if val, found := ctx["tpaqByteBypass"]; found {
+			flag, ok := val.(uint)
+
+			if !ok {
+				return nil, fmt.Errorf("TPAQ codec: invalid tpaqByteBypass parameter type")
+			}
+
+			byteBypass = flag != 0
+		}
+
+		return newTPAQEncoderWithMode(obs, &ctx, extra, byteBypass)
 
 	case NONE_TYPE:
 		return NewNullEntropyEncoder(obs)
