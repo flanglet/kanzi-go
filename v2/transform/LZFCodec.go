@@ -30,6 +30,11 @@ const (
 	_LZF_TAIL              = 18
 	_LZF_MIN_BLOCK_LENGTH  = _LZF_MIN_MATCH + _LZF_TAIL
 	_LZF_READ_LENGTH_GUARD = 4
+	// With 8 tag bits in 32-bit hashes[], storing (pos + 1) fits up to 2^24 - 1.
+	// Since anchor <= count - _LZF_TAIL (count - 18), blocks up to 16 MiB never overflow.
+	_LZF_MAX_TAGGED_BLOCK = 1 << 24
+	_LZF_POS_MASK         = uint32(0x00FFFFFF)
+	_LZF_TAG_MASK         = uint32(0xFF000000)
 )
 
 // LZFCodec is a fast raw LZ77 codec intended for use without an entropy coder.
@@ -56,8 +61,18 @@ func (this *LZFCodec) MaxEncodedLen(srcLen int) int {
 	return srcLen + srcLen/64 + 32
 }
 
-func hashLZF(value uint64, shift uint) int {
-	return int(((value << 16) * uint64(0xCF1BBCDCB7A56463)) >> shift)
+func hashProductLZF(value uint64) uint64 {
+	return (value << 16) * uint64(0xCF1BBCDCB7A56463)
+}
+
+func storeHashLZF(hashes []int32, value uint64, hashShift, tagShift uint, pos int, useTag bool) {
+	if useTag {
+		prod := hashProductLZF(value)
+		tag := uint32(prod>>tagShift) & _LZF_TAG_MASK
+		hashes[uint32(prod>>hashShift)] = int32(tag | uint32(pos+1))
+	} else {
+		hashes[uint32(hashProductLZF(value)>>hashShift)] = int32(pos)
+	}
 }
 
 func findMatchLZF(src []byte, pos, ref, limit int) int {
@@ -152,15 +167,34 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 	}
 
 	hashSize := 1 << hashLog
-	hashShift := uint(64 - hashLog)
 
 	if len(this.hashes) < hashSize {
 		this.hashes = make([]int32, hashSize)
 	}
 
-	for i := 0; i < hashSize; i++ {
-		this.hashes[i] = -1
+	if count <= _LZF_MAX_TAGGED_BLOCK {
+		if hashLog == _LZF_HASH_LOG {
+			return forwardTaggedDefaultLZF(this.hashes, src, dst)
+		}
+
+		return forwardLoopLZF(this.hashes, src, dst, uint(hashLog), true)
 	}
+
+	// count > _LZF_MAX_TAGGED_BLOCK (> 16 MiB) always uses _LZF_HASH_LOG.
+	return forwardLoopLZF(this.hashes, src, dst, _LZF_HASH_LOG, false)
+}
+
+// forwardTaggedDefaultLZF specializes the common hashLog == _LZF_HASH_LOG tagged path
+// so Go eliminates the useTag branches, uses constant shifts, and drops hashes[] bounds checks.
+func forwardTaggedDefaultLZF(hashes []int32, src, dst []byte) (uint, uint, error) {
+	const hashLog = _LZF_HASH_LOG
+	const hashShift = uint(64 - hashLog)
+	const tagShift = uint(32 - hashLog)
+	const hashSize = 1 << hashLog
+	hashes = hashes[:hashSize]
+
+	count := len(src)
+	clear(hashes)
 
 	srcEnd := count - _LZF_TAIL
 	maxDistance := _LZF_MAX_DISTANCE
@@ -179,8 +213,14 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		ref := -1
 		startPos := pos
 		currentWord := binary.LittleEndian.Uint64(src[pos:])
-		idx := hashLZF(currentWord, hashShift)
-		candidate := int(this.hashes[idx])
+		prod0 := hashProductLZF(currentWord)
+		idx := uint32(prod0 >> hashShift)
+		tag0 := uint32(prod0>>tagShift) & _LZF_TAG_MASK
+		entry0 := uint32(hashes[idx])
+		tagOk0 := (entry0 & _LZF_TAG_MASK) == tag0
+		// Empty slot is 0, so (0 & _LZF_POS_MASK) - 1 yields -1 without a branch.
+		candidate := int(entry0&_LZF_POS_MASK) - 1
+		store0 := int32(tag0 | uint32(pos+1))
 		pos1 := startPos + 1
 		nextWord := currentWord >> 8
 		refAtPos1 := pos1 - repeat
@@ -190,22 +230,22 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		// Try only the repeat distance at the next position before the current hash.
 		if matchAtPos1 {
 			if pos-candidate >= _LZF_MIN_DISTANCE {
-				this.hashes[idx] = int32(pos)
+				hashes[idx] = store0
 			}
 
 			pos = pos1
 			ref = refAtPos1
 		} else {
 			candidateDistance := pos - candidate
-			prefixMatch := candidate >= 0 && candidateDistance <= maxDistance &&
+			prefixMatch := tagOk0 && candidate >= 0 && candidateDistance <= maxDistance &&
 				((currentWord^binary.LittleEndian.Uint64(src[candidate:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
 
 			if !prefixMatch {
 				// Keep a matching candidate while it is too close to encode; later
 				// positions may use it once its distance reaches _LZF_MIN_DISTANCE.
-				this.hashes[idx] = int32(pos)
+				hashes[idx] = store0
 			} else if candidateDistance >= _LZF_MIN_DISTANCE {
-				this.hashes[idx] = int32(pos)
+				hashes[idx] = store0
 				ref = candidate
 			}
 
@@ -225,7 +265,7 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		if matchAtPos1 {
 			candidateDistance := startPos - candidate
 
-			if candidate >= 0 && candidateDistance >= _LZF_MIN_DISTANCE && candidateDistance <= maxDistance &&
+			if tagOk0 && candidate >= 0 && candidateDistance >= _LZF_MIN_DISTANCE && candidateDistance <= maxDistance &&
 				binary.LittleEndian.Uint32(src[startPos+length-3:]) == binary.LittleEndian.Uint32(src[candidate+length-3:]) &&
 				((currentWord^binary.LittleEndian.Uint64(src[candidate:]))&uint64(0x0000FFFFFFFFFFFF)) == 0 {
 				length0 := findMatchLZF(src, startPos, candidate, maxMatch)
@@ -242,16 +282,21 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		// Probe the next position and prefer an equally long match there,
 		// since it reaches one byte farther. Keep the mandatory literal tail.
 		if length < remaining {
-			h1 := hashLZF(nextWord, hashShift)
-			candidate1 := int(this.hashes[h1])
+			prod1 := hashProductLZF(nextWord)
+			h1 := uint32(prod1 >> hashShift)
+			tag1 := uint32(prod1>>tagShift) & _LZF_TAG_MASK
+			entry1 := uint32(hashes[h1])
+			tagOk1 := (entry1 & _LZF_TAG_MASK) == tag1
+			candidate1 := int(entry1&_LZF_POS_MASK) - 1
+			store1 := int32(tag1 | uint32(pos1+1))
 			candidateDistance1 := pos1 - candidate1
 
 			// Hash entries always refer to previously scanned positions.
-			prefixMatch1 := candidate1 >= 0 && candidateDistance1 <= maxDistance &&
+			prefixMatch1 := tagOk1 && candidate1 >= 0 && candidateDistance1 <= maxDistance &&
 				((nextWord^binary.LittleEndian.Uint64(src[candidate1:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
 
 			if candidateDistance1 >= _LZF_MIN_DISTANCE {
-				this.hashes[h1] = int32(pos1)
+				hashes[h1] = store1
 
 				// Test the last four bytes before extending a competing match.
 				if prefixMatch1 && binary.LittleEndian.Uint32(src[pos1+length-3:]) == binary.LittleEndian.Uint32(src[candidate1+length-3:]) {
@@ -303,7 +348,310 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 			} else if !prefixMatch1 {
 				// Keep a matching candidate while it is too close to encode;
 				// later positions may use it once its distance reaches _LZF_MIN_DISTANCE.
-				this.hashes[h1] = int32(pos1)
+				hashes[h1] = store1
+			}
+		}
+
+		for pos > anchor && ref > 0 && src[pos-1] == src[ref-1] && length < _LZF_MAX_MATCH {
+			pos--
+			ref--
+			length++
+		}
+
+		literals := pos - anchor
+
+		if literals > 0 {
+			if literals < 48 {
+				dst[encoded] = byte(literals - 1)
+				encoded++
+			} else {
+				if literals >= 1<<24 {
+					return uint(count), uint(encoded), errors.New("LZF forward transform skip: too many literals")
+				}
+
+				dst[encoded] = 0x2F
+				encoded++
+				encoded += writeLengthLZF(dst[encoded:], literals-48)
+			}
+
+			copy(dst[encoded:], src[anchor:anchor+literals])
+			encoded += literals
+		}
+
+		lenExtra := length - _LZF_MIN_MATCH
+		lenNibble := min(lenExtra, 15)
+		distance := pos - ref
+
+		if distance == repeat {
+			dst[encoded] = byte(0x30 | lenNibble)
+			encoded++
+		} else {
+			value := uint32(distance - _LZF_MIN_DISTANCE)
+			width := 1
+
+			if value >= 262144 {
+				width = 3
+			} else if value >= 1024 {
+				width = 2
+			}
+
+			dst[encoded] = byte((width << 6) | (int(value&3) << 4) | lenNibble)
+			encoded++
+			binary.LittleEndian.PutUint32(dst[encoded:], value>>2)
+			encoded += width
+		}
+
+		if lenNibble == 15 {
+			encoded += writeLengthLZF(dst[encoded:], lenExtra-15)
+		}
+
+		anchor = pos + length
+
+		startWord := binary.LittleEndian.Uint64(src[pos+2:])
+		storeHashLZF(hashes, startWord, hashShift, tagShift, pos+2, true)
+		storeHashLZF(hashes, startWord>>8, hashShift, tagShift, pos+3, true)
+		storeHashLZF(hashes, startWord>>16, hashShift, tagShift, pos+4, true)
+
+		if length > 10 {
+			step := 6 + (length >> 5)
+			for p := pos + 6; p < anchor-4; p += step {
+				storeHashLZF(hashes, binary.LittleEndian.Uint64(src[p:]), hashShift, tagShift, p, true)
+			}
+		}
+
+		tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
+		storeHashLZF(hashes, tailWord, hashShift, tagShift, anchor-4, true)
+		storeHashLZF(hashes, tailWord>>8, hashShift, tagShift, anchor-3, true)
+		storeHashLZF(hashes, tailWord>>16, hashShift, tagShift, anchor-2, true)
+		storeHashLZF(hashes, binary.LittleEndian.Uint64(src[anchor-1:]), hashShift, tagShift, anchor-1, true)
+		pos = anchor
+		repeat = distance
+		misses = 0
+	}
+
+	literals := count - anchor
+
+	if literals < 48 {
+		dst[encoded] = byte(literals - 1)
+		encoded++
+	} else {
+		if literals >= 1<<24 {
+			return uint(count), uint(encoded), errors.New("LZF forward transform skip: too many literals")
+		}
+
+		dst[encoded] = 0x2F
+		encoded++
+		encoded += writeLengthLZF(dst[encoded:], literals-48)
+	}
+
+	copy(dst[encoded:], src[anchor:])
+	encoded += literals
+
+	if encoded > count-count/100 {
+		return uint(count), uint(encoded), errors.New("LZF forward transform skip: no compression")
+	}
+
+	flags := (_LZF_MIN_MATCH - 2) << 1
+	if maxDistance == _LZF_MAX_DISTANCE {
+		flags |= 1
+	}
+
+	binary.LittleEndian.PutUint32(dst, uint32(count))
+	dst[4] = byte(flags)
+	return uint(count), uint(encoded), nil
+}
+
+func forwardLoopLZF(hashes []int32, src, dst []byte, hashLog uint, useTag bool) (uint, uint, error) {
+	count := len(src)
+	hashSize := 1 << hashLog
+	hashShift := 64 - hashLog
+	tagShift := 32 - hashLog
+
+	if useTag {
+		clear(hashes[:hashSize])
+	} else {
+		for i := 0; i < hashSize; i++ {
+			hashes[i] = -1
+		}
+	}
+
+	srcEnd := count - _LZF_TAIL
+	maxDistance := _LZF_MAX_DISTANCE
+
+	if srcEnd < 4*262144 {
+		maxDistance = 262151
+	}
+
+	pos := 0
+	anchor := 0
+	encoded := 5
+	repeat := 0
+	misses := 0
+
+	for pos < srcEnd-_LZF_MIN_MATCH {
+		ref := -1
+		startPos := pos
+		currentWord := binary.LittleEndian.Uint64(src[pos:])
+		var idx uint32
+		var candidate int
+		tagOk0 := true
+		var store0 int32
+
+		if useTag {
+			prod0 := hashProductLZF(currentWord)
+			idx = uint32(prod0 >> hashShift)
+			tag0 := uint32(prod0>>tagShift) & _LZF_TAG_MASK
+			entry0 := uint32(hashes[idx])
+			tagOk0 = (entry0 & _LZF_TAG_MASK) == tag0
+			// Empty slot is 0, so (0 & _LZF_POS_MASK) - 1 yields -1 without a branch.
+			candidate = int(entry0&_LZF_POS_MASK) - 1
+			store0 = int32(tag0 | uint32(pos+1))
+		} else {
+			idx = uint32(hashProductLZF(currentWord) >> hashShift)
+			candidate = int(hashes[idx])
+			store0 = int32(pos)
+		}
+
+		pos1 := startPos + 1
+		nextWord := currentWord >> 8
+		refAtPos1 := pos1 - repeat
+		matchAtPos1 := repeat >= _LZF_MIN_DISTANCE && repeat <= pos1 &&
+			((nextWord^binary.LittleEndian.Uint64(src[refAtPos1:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
+
+		// Try only the repeat distance at the next position before the current hash.
+		if matchAtPos1 {
+			if pos-candidate >= _LZF_MIN_DISTANCE {
+				hashes[idx] = store0
+			}
+
+			pos = pos1
+			ref = refAtPos1
+		} else {
+			candidateDistance := pos - candidate
+			prefixMatch := tagOk0 && candidate >= 0 && candidateDistance <= maxDistance &&
+				((currentWord^binary.LittleEndian.Uint64(src[candidate:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
+
+			if !prefixMatch {
+				// Keep a matching candidate while it is too close to encode; later
+				// positions may use it once its distance reaches _LZF_MIN_DISTANCE.
+				hashes[idx] = store0
+			} else if candidateDistance >= _LZF_MIN_DISTANCE {
+				hashes[idx] = store0
+				ref = candidate
+			}
+
+			if ref < 0 {
+				pos += 1 + (misses >> 5)
+				misses++
+				continue
+			}
+		}
+
+		// Use the pos+1 bound for both searches to avoid recomputing it.
+		remaining := srcEnd - startPos
+		maxMatch := min(remaining-1, _LZF_MAX_MATCH)
+		length := findMatchLZF(src, pos, ref, maxMatch)
+
+		// If startPos also has a valid hash candidate, prefer it when it yields a longer match.
+		if matchAtPos1 {
+			candidateDistance := startPos - candidate
+
+			if tagOk0 && candidate >= 0 && candidateDistance >= _LZF_MIN_DISTANCE && candidateDistance <= maxDistance &&
+				binary.LittleEndian.Uint32(src[startPos+length-3:]) == binary.LittleEndian.Uint32(src[candidate+length-3:]) &&
+				((currentWord^binary.LittleEndian.Uint64(src[candidate:]))&uint64(0x0000FFFFFFFFFFFF)) == 0 {
+				length0 := findMatchLZF(src, startPos, candidate, maxMatch)
+
+				if length0 > length+1 {
+					pos = startPos
+					ref = candidate
+					length = length0
+					matchAtPos1 = false
+				}
+			}
+		}
+
+		// Probe the next position and prefer an equally long match there,
+		// since it reaches one byte farther. Keep the mandatory literal tail.
+		if length < remaining {
+			var h1 uint32
+			var candidate1 int
+			tagOk1 := true
+			var store1 int32
+
+			if useTag {
+				prod1 := hashProductLZF(nextWord)
+				h1 = uint32(prod1 >> hashShift)
+				tag1 := uint32(prod1>>tagShift) & _LZF_TAG_MASK
+				entry1 := uint32(hashes[h1])
+				tagOk1 = (entry1 & _LZF_TAG_MASK) == tag1
+				candidate1 = int(entry1&_LZF_POS_MASK) - 1
+				store1 = int32(tag1 | uint32(pos1+1))
+			} else {
+				h1 = uint32(hashProductLZF(nextWord) >> hashShift)
+				candidate1 = int(hashes[h1])
+				store1 = int32(pos1)
+			}
+
+			candidateDistance1 := pos1 - candidate1
+
+			// Hash entries always refer to previously scanned positions.
+			prefixMatch1 := tagOk1 && candidate1 >= 0 && candidateDistance1 <= maxDistance &&
+				((nextWord^binary.LittleEndian.Uint64(src[candidate1:]))&uint64(0x0000FFFFFFFFFFFF)) == 0
+
+			if candidateDistance1 >= _LZF_MIN_DISTANCE {
+				hashes[h1] = store1
+
+				// Test the last four bytes before extending a competing match.
+				if prefixMatch1 && binary.LittleEndian.Uint32(src[pos1+length-3:]) == binary.LittleEndian.Uint32(src[candidate1+length-3:]) {
+					length1 := findMatchLZF(src, pos1, candidate1, maxMatch)
+					take1 := length1 > length+3
+
+					if !take1 {
+						v0 := uint32((pos - ref) - _LZF_MIN_DISTANCE)
+						w0 := 0
+
+						if !matchAtPos1 {
+							if v0 < 1024 {
+								w0 = 1
+							} else if v0 < 262144 {
+								w0 = 2
+							} else {
+								w0 = 3
+							}
+						}
+
+						v1 := uint32(candidateDistance1 - _LZF_MIN_DISTANCE)
+						w1 := 0
+
+						if candidateDistance1 != repeat {
+							if v1 < 1024 {
+								w1 = 1
+							} else if v1 < 262144 {
+								w1 = 2
+							} else {
+								w1 = 3
+							}
+						}
+
+						penalty := max(w1-w0, 0)
+
+						if pos == anchor && !matchAtPos1 {
+							penalty++
+						}
+
+						take1 = length1 > length+penalty
+					}
+
+					if take1 {
+						pos = pos1
+						ref = candidate1
+						length = length1
+					}
+				}
+			} else if !prefixMatch1 {
+				// Keep a matching candidate while it is too close to encode;
+				// later positions may use it once its distance reaches _LZF_MIN_DISTANCE.
+				hashes[h1] = store1
 			}
 		}
 
@@ -376,22 +724,22 @@ func (this *LZFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		anchor = pos + length
 
 		startWord := binary.LittleEndian.Uint64(src[pos+2:])
-		this.hashes[hashLZF(startWord, hashShift)] = int32(pos + 2)
-		this.hashes[hashLZF(startWord>>8, hashShift)] = int32(pos + 3)
-		this.hashes[hashLZF(startWord>>16, hashShift)] = int32(pos + 4)
+		storeHashLZF(hashes, startWord, hashShift, tagShift, pos+2, useTag)
+		storeHashLZF(hashes, startWord>>8, hashShift, tagShift, pos+3, useTag)
+		storeHashLZF(hashes, startWord>>16, hashShift, tagShift, pos+4, useTag)
 
 		if length > 10 {
 			step := 6 + (length >> 5)
 			for p := pos + 6; p < anchor-4; p += step {
-				this.hashes[hashLZF(binary.LittleEndian.Uint64(src[p:]), hashShift)] = int32(p)
+				storeHashLZF(hashes, binary.LittleEndian.Uint64(src[p:]), hashShift, tagShift, p, useTag)
 			}
 		}
 
 		tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
-		this.hashes[hashLZF(tailWord, hashShift)] = int32(anchor - 4)
-		this.hashes[hashLZF(tailWord>>8, hashShift)] = int32(anchor - 3)
-		this.hashes[hashLZF(tailWord>>16, hashShift)] = int32(anchor - 2)
-		this.hashes[hashLZF(binary.LittleEndian.Uint64(src[anchor-1:]), hashShift)] = int32(anchor - 1)
+		storeHashLZF(hashes, tailWord, hashShift, tagShift, anchor-4, useTag)
+		storeHashLZF(hashes, tailWord>>8, hashShift, tagShift, anchor-3, useTag)
+		storeHashLZF(hashes, tailWord>>16, hashShift, tagShift, anchor-2, useTag)
+		storeHashLZF(hashes, binary.LittleEndian.Uint64(src[anchor-1:]), hashShift, tagShift, anchor-1, useTag)
 		pos = anchor
 		repeat = distance
 		misses = 0
