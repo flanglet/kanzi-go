@@ -66,13 +66,7 @@ func NewEntropyDecoder(ibs kanzi.InputBitStream, ctx map[string]any,
 		return NewFPAQDecoderWithCtx(ibs, &ctx)
 
 	case CM_TYPE:
-		predictor, err := NewCMPredictor(&ctx)
-
-		if err != nil {
-			return nil, err
-		}
-
-		return NewBinaryEntropyDecoder(ibs, predictor)
+		return NewCMEntropyDecoderWithCtx(ibs, &ctx)
 
 	case TPAQ_TYPE:
 		return newTPAQDecoderWithMode(ibs, &ctx, false)
@@ -112,13 +106,7 @@ func NewEntropyEncoder(obs kanzi.OutputBitStream, ctx map[string]any,
 		return NewFPAQEncoderWithCtx(obs, &ctx)
 
 	case CM_TYPE:
-		predictor, err := NewCMPredictor(&ctx)
-
-		if err != nil {
-			return nil, err
-		}
-
-		return NewBinaryEntropyEncoder(obs, predictor)
+		return NewCMEntropyEncoderWithCtx(obs, &ctx)
 
 	case TPAQ_TYPE:
 		// Enable byte bypass by default for regular TPAQ
