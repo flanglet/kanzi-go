@@ -810,6 +810,18 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 			litIdx++
 		}
 
+		cond := this.minMatch == _ROLZ_MIN_MATCH3
+		fastKey2 := cond && delta == 2
+		var nextKey uint32
+
+		if dstIdx < sizeChunk {
+			if cond {
+				nextKey = getKey1(buf[dstIdx-delta:])
+			} else {
+				nextKey = getKey2(buf[dstIdx-delta:])
+			}
+		}
+
 		// Next chunk
 		for dstIdx < sizeChunk {
 			// token LLLLLMMM -> L lit length, M match length
@@ -844,32 +856,75 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 			}
 
 			if litLen > 0 {
-				if dstIdx+litLen > len(litBuf) {
+				if litLen > sizeChunk-dstIdx {
 					err = errors.New("ROLZ codec inverse transform failed: invalid data")
 					goto End
 				}
 
-				srcInc := 0
-				d := buf[dstIdx-delta:]
-				copy(d[delta:], litBuf[litIdx:litIdx+litLen])
+				litP := litBuf[litIdx : litIdx+litLen]
 
-				if this.minMatch == _ROLZ_MIN_MATCH3 {
-					for n := 0; n < litLen; n++ {
-						key := getKey1(d[n:])
-						c := (this.counters[key] + 1) & this.maskChecks
-						this.matches[(key<<this.logPosChecks)+uint32(c)] = uint32(dstIdx + n)
-						this.counters[key] = c
-						n += (srcInc >> 6)
-						srcInc++
+				if fastKey2 {
+					// Register n == 0 using nextKey and read subsequent keys from litP
+					// to avoid store-to-load forwarding stalls against buf.
+					c0 := (this.counters[nextKey] + 1) & this.maskChecks
+					this.counters[nextKey] = c0
+					this.matches[(nextKey<<this.logPosChecks)+uint32(c0)] = uint32(dstIdx)
+
+					if litLen == 1 {
+						b0 := litP[0]
+						buf[dstIdx] = b0
+						nextKey = (nextKey >> 8) | (uint32(b0) << 8)
+					} else {
+						copy(buf[dstIdx:], litP)
+
+						key1 := (nextKey >> 8) | (uint32(litP[0]) << 8)
+						c1 := (this.counters[key1] + 1) & this.maskChecks
+						this.counters[key1] = c1
+						this.matches[(key1<<this.logPosChecks)+uint32(c1)] = uint32(dstIdx + 1)
+
+						limit := min(litLen, 64)
+
+						for n := 2; n < limit; n++ {
+							key := getKey1(litP[n-2:])
+							c := (this.counters[key] + 1) & this.maskChecks
+							this.counters[key] = c
+							this.matches[(key<<this.logPosChecks)+uint32(c)] = uint32(dstIdx + n)
+						}
+
+						for n, srcInc := 64, 64; n < litLen; n++ {
+							key := getKey1(litP[n-2:])
+							c := (this.counters[key] + 1) & this.maskChecks
+							this.counters[key] = c
+							this.matches[(key<<this.logPosChecks)+uint32(c)] = uint32(dstIdx + n)
+							n += (srcInc >> 6)
+							srcInc++
+						}
+
+						nextKey = getKey1(litP[litLen-2:])
 					}
 				} else {
-					for n := 0; n < litLen; n++ {
-						key := getKey2(d[n:])
-						c := (this.counters[key] + 1) & this.maskChecks
-						this.matches[(key<<this.logPosChecks)+uint32(c)] = uint32(dstIdx + n)
-						this.counters[key] = c
-						n += (srcInc >> 6)
-						srcInc++
+					srcInc := 0
+					d := buf[dstIdx-delta:]
+					copy(d[delta:], litP)
+
+					if cond {
+						for n := 0; n < litLen; n++ {
+							key := getKey1(d[n:])
+							c := (this.counters[key] + 1) & this.maskChecks
+							this.matches[(key<<this.logPosChecks)+uint32(c)] = uint32(dstIdx + n)
+							this.counters[key] = c
+							n += (srcInc >> 6)
+							srcInc++
+						}
+					} else {
+						for n := 0; n < litLen; n++ {
+							key := getKey2(d[n:])
+							c := (this.counters[key] + 1) & this.maskChecks
+							this.matches[(key<<this.logPosChecks)+uint32(c)] = uint32(dstIdx + n)
+							this.counters[key] = c
+							n += (srcInc >> 6)
+							srcInc++
+						}
 					}
 				}
 
@@ -885,6 +940,14 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 					err = errors.New("ROLZ codec inverse transform failed: invalid data")
 					goto End
 				}
+
+				if !fastKey2 {
+					if cond {
+						nextKey = getKey1(buf[dstIdx-delta:])
+					} else {
+						nextKey = getKey2(buf[dstIdx-delta:])
+					}
+				}
 			}
 
 			// Sanity check
@@ -895,19 +958,38 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 
 			matchIdx := int32(mIdxBuf[mIdx] & 0xFF)
 			mIdx++
-			var key uint32
-
-			if this.minMatch == _ROLZ_MIN_MATCH3 {
-				key = getKey1(buf[dstIdx-delta:])
-			} else {
-				key = getKey2(buf[dstIdx-delta:])
-			}
-
+			key := nextKey
 			m := this.matches[key<<this.logPosChecks : (key+1)<<this.logPosChecks]
 			ref := int(m[(this.counters[key]-matchIdx)&this.maskChecks])
 			this.counters[key] = (this.counters[key] + 1) & this.maskChecks
 			m[this.counters[key]] = uint32(dstIdx)
-			dstIdx = emitCopy(buf, dstIdx, ref, matchLen+this.minMatch)
+
+			copyLen := matchLen + this.minMatch
+			dist := dstIdx - ref
+			hasNextKey := true
+
+			if dist >= copyLen && copyLen >= delta {
+				if cond {
+					nextKey = getKey1(buf[ref+copyLen-delta:])
+				} else {
+					nextKey = getKey2(buf[ref+copyLen-delta:])
+				}
+			} else if fastKey2 && dist == 1 {
+				b := uint32(buf[ref])
+				nextKey = b | (b << 8)
+			} else {
+				hasNextKey = false
+			}
+
+			dstIdx = emitCopy(buf, dstIdx, ref, copyLen)
+
+			if !hasNextKey && dstIdx < sizeChunk {
+				if cond {
+					nextKey = getKey1(buf[dstIdx-delta:])
+				} else {
+					nextKey = getKey2(buf[dstIdx-delta:])
+				}
+			}
 		}
 
 		if tkIdx != tkLen || mIdx != mIdxLen || litIdx != litLenDecoded || lenIdx != mLenLen {
