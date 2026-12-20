@@ -738,6 +738,58 @@ func TestFPAQZeroDeclaredSize(t *testing.T) {
 	}
 }
 
+func TestCMEntropyBufferGrowth(t *testing.T) {
+	const size = 1 << 20
+	values := make([]byte, size)
+	decoded := make([]byte, size)
+	for i := range decoded {
+		decoded[i] = 0xAA
+	}
+
+	bufferStream := internal.NewBufferStream()
+	obs, err := bitstream.NewDefaultOutputBitStream(bufferStream, 1<<15)
+	if err != nil {
+		t.Fatalf("Failed to create OutputBitStream: %v", err)
+	}
+
+	encoder, err := NewCMEntropyEncoder(obs)
+	if err != nil {
+		t.Fatalf("Cannot create CMEntropyEncoder: %v", err)
+	}
+
+	written, err := encoder.Write(values)
+	if err != nil || written != size {
+		t.Fatalf("CMEntropyEncoder.Write returned (%d, %v), want (%d, nil)", written, err, size)
+	}
+	encoder.Dispose()
+	if err = obs.Close(); err != nil {
+		t.Fatalf("Error closing OutputBitStream: %v", err)
+	}
+
+	ibs, err := bitstream.NewDefaultInputBitStream(bufferStream, 1<<15)
+	if err != nil {
+		t.Fatalf("Failed to create InputBitStream: %v", err)
+	}
+
+	decoder, err := NewCMEntropyDecoder(ibs)
+	if err != nil {
+		t.Fatalf("Cannot create CMEntropyDecoder: %v", err)
+	}
+
+	read, err := decoder.Read(decoded)
+	if err != nil || read != size {
+		t.Fatalf("CMEntropyDecoder.Read returned (%d, %v), want (%d, nil)", read, err, size)
+	}
+	decoder.Dispose()
+	if err = ibs.Close(); err != nil {
+		t.Fatalf("Error closing InputBitStream: %v", err)
+	}
+
+	if !bytes.Equal(values, decoded) {
+		t.Fatal("Mismatch in CM entropy buffer growth test")
+	}
+}
+
 func TestBinaryEntropyZeroDeclaredSize(t *testing.T) {
 	const size = 1 << 20
 	values := make([]byte, size)
@@ -749,7 +801,7 @@ func TestBinaryEntropyZeroDeclaredSize(t *testing.T) {
 		t.Fatalf("Failed to create OutputBitStream: %v", err)
 	}
 
-	encoder := getEncoder("CM", obs)
+	encoder := getEncoder("CM", obs, 8)
 
 	if encoder == nil {
 		t.Fatal("Cannot create binary entropy encoder")
@@ -793,7 +845,7 @@ func TestBinaryEntropyZeroDeclaredSize(t *testing.T) {
 		t.Fatalf("Failed to create InputBitStream for binary entropy codec: %v", err)
 	}
 
-	decoder := getDecoder("CM", ibs)
+	decoder := getDecoder("CM", ibs, 8)
 
 	if decoder == nil {
 		t.Fatal("Cannot create binary entropy decoder")
@@ -1342,7 +1394,7 @@ func testEntropyVersionCorrectness(codecName string, version uint, verbose bool)
 		}
 		ibs, _ := bitstream.NewDefaultInputBitStream(bs, 16384)
 		decodeVersion := version
-		if codecName == "FPAQ" {
+		if codecName == "FPAQ" || codecName == "CM" {
 			// Even legacy encoder contexts must produce version 8 payloads.
 			decodeVersion = 8
 		}
@@ -1507,7 +1559,7 @@ func TestCMCodecSpecificPatterns(t *testing.T) {
 				t.Fatalf("Failed to create OutputBitStream: %v", err)
 			}
 
-			encoder := getEncoder("CM", obs)
+			encoder := getEncoder("CM", obs, 8)
 			if encoder == nil {
 				t.Fatalf("Cannot create CM encoder")
 			}
@@ -1553,7 +1605,7 @@ func TestCMCodecSpecificPatterns(t *testing.T) {
 				t.Fatalf("Failed to create InputBitStream: %v", err)
 			}
 
-			decoder := getDecoder("CM", ibs)
+			decoder := getDecoder("CM", ibs, 8)
 			if decoder == nil {
 				t.Fatalf("Cannot create CM decoder")
 			}
