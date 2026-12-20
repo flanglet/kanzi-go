@@ -121,9 +121,9 @@ func (this *ByteTransformSequence) Forward(src, dst []byte) (uint, uint, error) 
 	if !inIsDst {
 		if len(dst) < int(length) {
 			this.skipFlags = _TRANSFORM_SKIP_MASK
-		} else {
-			copy(dst, in[0:length])
+			return 0, 0, fmt.Errorf("Output buffer is too small - size: %d, required %d", len(dst), length)
 		}
+		copy(dst, in[0:length])
 	}
 
 	return blockSize, length, nil

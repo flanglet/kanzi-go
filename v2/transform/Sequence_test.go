@@ -121,3 +121,45 @@ func TestSequenceStageFailureRecovery(t *testing.T) {
 		}
 	}
 }
+
+type stageShrinkProbe struct{}
+
+func (p *stageShrinkProbe) MaxEncodedLen(n int) int { return n }
+func (p *stageShrinkProbe) Forward(src, dst []byte) (uint, uint, error) {
+	copy(dst, src[:len(src)/2])
+	return uint(len(src)), uint(len(src) / 2), nil
+}
+func (p *stageShrinkProbe) Inverse(src, dst []byte) (uint, uint, error) {
+	return 0, 0, errors.New("not implemented")
+}
+
+type smallInputExpandingProbe struct{}
+
+func (p *smallInputExpandingProbe) MaxEncodedLen(n int) int {
+	if n < 16 {
+		return 64
+	}
+	return n
+}
+func (p *smallInputExpandingProbe) Forward(src, dst []byte) (uint, uint, error) {
+	return uint(len(src)), 32, nil
+}
+func (p *smallInputExpandingProbe) Inverse(src, dst []byte) (uint, uint, error) {
+	return 0, 0, errors.New("not implemented")
+}
+
+func TestSequenceRejectsFinalOverflow(t *testing.T) {
+	// Stage 0 shrinks 16 -> 8 into dst (len 16); stage 1 expands 8 -> 32 into a temp buffer (inIsDst == false),
+	// exercising the final dst capacity guard without violating stage slice bounds.
+	probes := []kanzi.ByteTransform{&stageShrinkProbe{}, &smallInputExpandingProbe{}}
+	seq, err := NewByteTransformSequence(probes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := make([]byte, 16)
+	dst := make([]byte, seq.MaxEncodedLen(len(src)))
+	n, m, err := seq.Forward(src, dst)
+	if err == nil || n != 0 || m != 0 || seq.SkipFlags() != _TRANSFORM_SKIP_MASK {
+		t.Fatalf("Forward=(%d,%d,%v) skip=%02x, want error and zero counts", n, m, err, seq.SkipFlags())
+	}
+}
