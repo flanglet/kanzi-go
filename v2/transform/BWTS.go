@@ -21,17 +21,22 @@ import (
 )
 
 const (
-	_BWTS_MAX_BLOCK_SIZE = 1024 * 1024 * 1024 // 1 GB
+	_BWTS_MAX_BLOCK_SIZE    = 1024 * 1024 * 1024 // 1 GB
+	_BWTS_MAX_PACKED_INWORD = 1 << 23            // 8 MiB
+	_BWTS_MAX_PACKED_BITSET = 1 << 24            // 16 MiB
 )
 
 // BWTS Bijective version of the Burrows-Wheeler Transform
 // The main advantage over the regular BWT is that there is no need for a primary
-// index (hence the bijectivity). BWTS is about 10% slower than BWT.
+// index (hence the bijectivity). Single-threaded forward is slightly slower than
+// BWT; inverse is significantly slower because it follows a single LF cycle
+// without primary indexes.
 // Forward transform based on the code at https://code.google.com/p/mk-bwts/
 // by Neal Burns and DivSufSort (port of libDivSufSort by Yuta Mori)
 type BWTS struct {
 	buffer1 []int32
 	buffer2 []int32
+	visited []uint64
 	saAlgo  *DivSufSort
 }
 
@@ -128,7 +133,7 @@ func (this *BWTS) Forward(src, dst []byte) (uint, uint, error) {
 			for testRank < count32-1 {
 				nextRankStart := sa[testRank+1]
 
-				if j > nextRankStart || src[j] != src[nextRankStart] || refRank < isa[nextRankStart+1] {
+				if j > nextRankStart || src[j] != src[nextRankStart] || nextRankStart+1 >= count32 || refRank < isa[nextRankStart+1] {
 					break
 				}
 
@@ -187,7 +192,7 @@ func (this *BWTS) moveLyndonWordHead(sa, isa []int32, data []byte, count, start,
 			nextStart++
 		}
 
-		if k == size && rank < isa[nextStart] {
+		if k == size && (nextStart >= count || rank < isa[nextStart]) {
 			break
 		}
 
@@ -241,7 +246,7 @@ func (this *BWTS) Inverse(src, dst []byte) (uint, uint, error) {
 	}
 
 	// Aliasing
-	lf := this.buffer1
+	lf := this.buffer1[:count]
 
 	buckets := [256]int32{}
 
@@ -258,28 +263,97 @@ func (this *BWTS) Inverse(src, dst []byte) (uint, uint, error) {
 		buckets[i] = sum - buckets[i]
 	}
 
-	for i := 0; i < count; i++ {
-		lf[i] = buckets[src[i]]
-		buckets[src[i]]++
-	}
+	if count <= _BWTS_MAX_PACKED_INWORD {
+		// <= 8 MiB: pack (next << 8) | src[p] with bit 31 as visited flag
+		// to avoid a second random read (src[p]) per byte.
+		const visitedBit = uint32(0x80000000)
 
-	// Build inverse
-	for i, j := 0, count-1; j >= 0; i++ {
-		if lf[i] < 0 {
-			continue
+		for i := 0; i < count; i++ {
+			b := uint32(src[i])
+			lf[i] = int32((uint32(buckets[b]) << 8) | b)
+			buckets[b]++
 		}
 
-		p := int32(i)
+		for i, j := 0, count-1; j >= 0; i++ {
+			if lf[i] < 0 {
+				continue
+			}
 
-		for {
-			dst[j] = src[p]
-			j--
-			t := lf[p]
-			lf[p] = -1
-			p = t
+			p := uint32(i)
 
-			if lf[p] < 0 {
-				break
+			for {
+				v := uint32(lf[p])
+				lf[p] = int32(v | visitedBit)
+				dst[j] = byte(v)
+				j--
+				p = v >> 8
+
+				if lf[p] < 0 {
+					break
+				}
+			}
+		}
+	} else if count <= _BWTS_MAX_PACKED_BITSET {
+		// <= 16 MiB: pack (next << 8) | src[p] and keep visited flags in a
+		// compact bitset so the 32-64 MiB table stays read-only during chase.
+		nWords := (count + 63) >> 6
+
+		if len(this.visited) < nWords {
+			this.visited = make([]uint64, nWords)
+		}
+
+		vis := this.visited[:nWords]
+		clear(vis)
+
+		for i := 0; i < count; i++ {
+			b := uint32(src[i])
+			lf[i] = int32((uint32(buckets[b]) << 8) | b)
+			buckets[b]++
+		}
+
+		for i, j := 0, count-1; j >= 0; i++ {
+			if ((vis[i>>6] >> (i & 63)) & 1) != 0 {
+				continue
+			}
+
+			p := uint32(i)
+
+			for {
+				vis[p>>6] |= uint64(1) << (p & 63)
+				v := uint32(lf[p])
+				dst[j] = byte(v)
+				j--
+				p = v >> 8
+
+				if ((vis[p>>6] >> (p & 63)) & 1) != 0 {
+					break
+				}
+			}
+		}
+	} else {
+		// > 16 MiB: fall back to unpacked LF indices with -1 as visited marker.
+		for i := 0; i < count; i++ {
+			lf[i] = buckets[src[i]]
+			buckets[src[i]]++
+		}
+
+		for i, j := 0, count-1; j >= 0; i++ {
+			if lf[i] < 0 {
+				continue
+			}
+
+			p := int32(i)
+
+			for {
+				dst[j] = src[p]
+				j--
+				t := lf[p]
+				lf[p] = -1
+				p = t
+
+				if lf[p] < 0 {
+					break
+				}
 			}
 		}
 	}

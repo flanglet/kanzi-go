@@ -19,20 +19,19 @@ import (
 	"fmt"
 	"math/rand"
 	"testing"
-	"time"
 
 	kanzi "github.com/flanglet/kanzi-go/v2"
 )
 
 func TestBWT(b *testing.T) {
 	if err := testCorrectnessBWT(true, testing.Verbose()); err != nil {
-		b.Error(err)
+		b.Errorf("seed base=0x425754: %v", err)
 	}
 }
 
 func TestBWTS(b *testing.T) {
 	if err := testCorrectnessBWT(false, testing.Verbose()); err != nil {
-		b.Error(err)
+		b.Errorf("seed base=0x425754: %v", err)
 	}
 }
 
@@ -138,7 +137,7 @@ func testCorrectnessBWT(isBWT, verbose bool) error {
 			fmt.Printf("\nTest %v\n", ii)
 		}
 
-		rnd := rand.New(rand.NewSource(time.Now().UnixNano()))
+		rnd := rand.New(rand.NewSource(0x425754 + int64(ii)))
 
 		var buf1 []byte
 		var buf2 []byte
