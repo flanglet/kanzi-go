@@ -618,7 +618,10 @@ func TestReaderIgnoresLegacyV6XXHash64(t *testing.T) {
 func TestHeaderlessRoundTrip(t *testing.T) {
 	input := bytes.Repeat([]byte("headerless-roundtrip-"), 64)
 	compressed := compressToBytes(t, input, "LZ", "ANS0", 1024, 1, 32, true)
-	r, err := NewHeaderlessReader(stdio.NopCloser(bytes.NewReader(compressed)), 1, "LZ", "ANS0", 1024, 32, int64(len(input)), _BITSTREAM_FORMAT_VERSION)
+	r, err := NewReaderWithCtx(stdio.NopCloser(bytes.NewReader(compressed)), map[string]any{
+		"headerless": true, "jobs": uint(1), "transform": "LZ", "entropy": "ANS0",
+		"blockSize": uint(1024), "checksum": uint(32), "outputSize": int64(len(input)),
+	})
 
 	if err != nil {
 		t.Fatalf("create headerless reader: %v", err)
@@ -672,6 +675,56 @@ func TestChecksumModes(t *testing.T) {
 	}
 }
 
+func TestWriterBatchesBufferedBlocks(t *testing.T) {
+	const blockSize = 1024
+
+	for _, tc := range []struct {
+		name     string
+		jobs     uint
+		blocks   int
+		sizeHint int64
+	}{
+		{"64 jobs", 64, 66, 66 * blockSize},
+		{"underestimated size", 4, 7, blockSize},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			input := make([]byte, tc.blocks*blockSize)
+
+			for i := range input {
+				input[i] = byte(i / blockSize)
+			}
+
+			dst := &memoryWriteCloser{}
+			w, err := NewWriter(dst, "NONE", "NONE", blockSize, tc.jobs, 32, tc.sizeHint, false)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			if n, err := w.Write(input); err != nil || n != len(input) {
+				t.Fatalf("write: n=%d err=%v", n, err)
+			}
+
+			if err := w.Close(); err != nil {
+				t.Fatal(err)
+			}
+
+			r, err := NewReader(stdio.NopCloser(bytes.NewReader(dst.data)), 2)
+
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			defer r.Close()
+			got, err := stdio.ReadAll(r)
+
+			if err != nil || !bytes.Equal(got, input) {
+				t.Fatalf("decoded data mismatch: got %d bytes, want %d, err=%v", len(got), len(input), err)
+			}
+		})
+	}
+}
+
 func TestLargeReadRequest(t *testing.T) {
 	input := []byte("large-read-request")
 	compressed := compressToBytes(t, input, "NONE", "HUFFMAN", 1024, 1, 0, false)
@@ -707,7 +760,89 @@ func TestPayloadChecksumMismatch(t *testing.T) {
 	}
 
 	stream := buildCopyBlockStreamFixture(t, 7, payload, 32, uint64(hasher.Hash(payload)^1), true)
-	expectReadIOError(t, stream, kanzi.ERR_CRC_CHECK, "Corrupted bitstream")
+	r, err := NewReader(stdio.NopCloser(bytes.NewReader(stream)), 2)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer r.Close()
+	dst := make([]byte, len(payload))
+
+	n, err := r.Read(dst)
+	ioErr, ok := err.(*IOError)
+
+	if n != 0 || !ok || ioErr.ErrorCode() != kanzi.ERR_CRC_CHECK {
+		t.Fatalf("first read returned (%d, %v), want checksum error and no bytes", n, err)
+	}
+
+	if n, next := r.Read(dst); n != 0 || next != err {
+		t.Fatalf("next read returned (%d, %v), want the same error and no bytes", n, next)
+	}
+}
+
+func TestReaderDiscardsFailedParallelBatch(t *testing.T) {
+	const blockSize = 1024
+	const jobs = 2
+	const mode = _COPY_BLOCK_MASK | 0x20 // Two-byte block length.
+	const checksumBits = 32
+	transformType, err := transform.GetType("NONE")
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	hasher, err := hash.NewXXHash32(_BITSTREAM_TYPE)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	header := buildHeaderFixture(t, _BITSTREAM_TYPE, _BITSTREAM_FORMAT_VERSION,
+		checksumSizeBitsToToken(checksumBits), entropy.NONE_TYPE, transformType, blockSize, 0, 0, true)
+	var blocks [4][]byte
+	var expected []byte
+
+	for i := range blocks {
+		payload := bytes.Repeat([]byte{byte(i + 1)}, blockSize)
+		checksum := hasher.Hash(payload)
+
+		if i < jobs {
+			expected = append(expected, payload...)
+		}
+
+		if i == len(blocks)-1 {
+			checksum ^= 1 // Only the last block fails, after a valid block in the same batch.
+		}
+
+		blocks[i] = buildBlockPayloadFixture(t, mode, nil, 0, blockSize, checksumBits,
+			uint64(checksum), payload, true, true)
+	}
+
+	stream := buildStreamFixture(t, header, blocks[:]...)
+	reader, err := NewReader(stdio.NopCloser(bytes.NewReader(stream)), jobs)
+
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	defer reader.Close()
+	const guard = 0xA5
+	dst := bytes.Repeat([]byte{guard}, len(blocks)*blockSize)
+	n, err := reader.Read(dst)
+	ioErr, ok := err.(*IOError)
+
+	if n != len(expected) || !ok || ioErr.ErrorCode() != kanzi.ERR_CRC_CHECK {
+		t.Fatalf("read returned (%d, %v), want %d verified bytes and a checksum error", n, err, len(expected))
+	}
+
+	if !bytes.Equal(dst[:n], expected) || !bytes.Equal(dst[n:], bytes.Repeat([]byte{guard}, len(dst)-n)) {
+		t.Fatal("read copied data from the failed batch or altered verified data")
+	}
+
+	if n, next := reader.Read(dst); n != 0 || next != err {
+		t.Fatalf("next read returned (%d, %v), want the same error and no bytes", n, next)
+	}
 }
 
 func TestPayloadXXHash64Mismatch(t *testing.T) {

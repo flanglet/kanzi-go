@@ -96,6 +96,7 @@ func TestCompressedStream(b *testing.T) {
 }
 
 func compress(block []byte, entropy, transform string, rng *rand.Rand) int {
+	expected := append([]byte(nil), block...)
 	jobs := uint(rng.Intn(4) + 1)
 	var blockSize uint
 
@@ -163,11 +164,17 @@ func compress(block []byte, entropy, transform string, rng *rand.Rand) int {
 		}
 
 		// Decompress block
-		_, err = r.Read(block)
+		decoded, readErr := stdio.ReadAll(r)
+		err = readErr
 
 		if err != nil {
 			fmt.Printf("%v\n", err)
 			return 7
+		}
+
+		if !bytes.Equal(decoded, expected) {
+			fmt.Printf("decoded data mismatch: got %d bytes, want %d\n", len(decoded), len(block))
+			return 9
 		}
 
 		// Close Reader
@@ -179,9 +186,7 @@ func compress(block []byte, entropy, transform string, rng *rand.Rand) int {
 		}
 	}
 
-	// If we made it until here, the roundtrip is valid.
-	// The checksum verification guarantees that the data
-	// has been decompressed correctly.
+	// EOF and an independent byte comparison establish the round trip.
 	return 0
 }
 
