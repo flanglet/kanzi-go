@@ -110,11 +110,7 @@ func (this *LZPXCodec) Forward(src, dst []byte) (uint, uint, error) {
 			return 0, 0, errors.New("LZPX forward transform skip: output buffer too small")
 		}
 
-		size := count - srcIdx
-
-		if size > _LZPX_CHUNK_SIZE {
-			size = _LZPX_CHUNK_SIZE
-		}
+		size := min(count-srcIdx, _LZPX_CHUNK_SIZE)
 
 		var seen [4]uint64
 		alphabet := 0
@@ -146,7 +142,7 @@ func (this *LZPXCodec) Forward(src, dst []byte) (uint, uint, error) {
 		nbCodes := 0
 
 		// Mark present bytes as literals; absent bytes become end and match codes.
-		for k := 0; k < 4; k++ {
+		for k := range 4 {
 			binary.LittleEndian.PutUint64(dst[dstIdx+(k<<3):], seen[k])
 			absent := ^seen[k]
 
@@ -338,7 +334,7 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 
 	firstTokens := firstChunk + 32
 
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		val := uint(src[firstTokens+i])
 
 		if (uint(src[firstChunk+(int(val)>>3)]) & (1 << (val & 7))) == 0 {
@@ -369,7 +365,7 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		// - next codes = short matches [minMatch .. maxShort]
 		// - second-to-last code = maxShort + 1 (base for 1-byte offset 0..255)
 		// - last code = maxShort + 2 (marker for base maxShort + 257 + LEB128)
-		for k := 0; k < 4; k++ {
+		for k := range 4 {
 			absent := ^binary.LittleEndian.Uint64(src[srcIdx+(k<<3):])
 
 			for absent != 0 {
@@ -557,16 +553,6 @@ func lzpxFindMatch(src []byte, srcIdx, ref, maxMatch int) int {
 		}
 
 		n += 8
-	}
-
-	if n+4 <= maxMatch {
-		diff := binary.LittleEndian.Uint32(src[srcIdx+n:]) ^ binary.LittleEndian.Uint32(src[ref+n:])
-
-		if diff != 0 {
-			return n + (bits.TrailingZeros32(diff) >> 3)
-		}
-
-		n += 4
 	}
 
 	for n < maxMatch && src[srcIdx+n] == src[ref+n] {

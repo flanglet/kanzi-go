@@ -437,11 +437,31 @@ func (this *LZXCodec) Forward(src, dst []byte) (uint, uint, error) {
 				}
 			}
 
-			// Extend backwards
-			for (srcIdx > anchor) && (ref > 0) && (src[srcIdx-1] == src[ref-1]) {
-				bestLen++
-				ref--
-				srcIdx--
+			// Extend backwards: gate on 1 byte first since most matches cannot extend.
+			if (srcIdx > anchor) && (ref > 0) && (src[srcIdx-1] == src[ref-1]) {
+				maxBack := min(srcIdx-anchor, ref)
+				back := 1
+
+				for back+8 <= maxBack {
+					diff := binary.BigEndian.Uint64(src[srcIdx-back-8:]) ^
+						binary.BigEndian.Uint64(src[ref-back-8:])
+
+					if diff != 0 {
+						back += bits.TrailingZeros64(diff) >> 3
+						maxBack = back
+						break
+					}
+
+					back += 8
+				}
+
+				for (back < maxBack) && (src[srcIdx-back-1] == src[ref-back-1]) {
+					back++
+				}
+
+				bestLen += back
+				ref -= back
+				srcIdx -= back
 			}
 
 			if bestLen > _LZX_MAX_MATCH {
@@ -1749,7 +1769,7 @@ func (this *LZPCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		if matchLen <= dstIdx-ref {
 			copy(dst[dstIdx:], dst[ref:ref+matchLen])
 		} else {
-			for i := 0; i < matchLen; i++ {
+			for i := range matchLen {
 				dst[dstIdx+i] = dst[ref+i]
 			}
 		}

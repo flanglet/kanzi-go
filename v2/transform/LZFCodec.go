@@ -470,7 +470,7 @@ func forwardLoopLZF(hashes []int32, src, dst []byte, hashLog uint, useTag bool) 
 	if useTag {
 		clear(hashes[:hashSize])
 	} else {
-		for i := 0; i < hashSize; i++ {
+		for i := range hashSize {
 			hashes[i] = -1
 		}
 	}
