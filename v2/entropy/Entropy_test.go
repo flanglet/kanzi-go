@@ -64,7 +64,7 @@ func TestHuffman1(t *testing.T) {
 		32767, 32768, 32769, 32801, 131071, 131072, 131073, 262143, 262144,
 		262145, 262177, 524287, 524288, 524289, 524321}
 
-	for pattern := 0; pattern < 4; pattern++ {
+	for pattern := range 4 {
 		for _, size := range sizes {
 			src := make([]byte, size+6)
 			dst := make([]byte, size+6)
@@ -75,7 +75,7 @@ func TestHuffman1(t *testing.T) {
 
 			state := uint32(12345)
 
-			for i := 0; i < size; i++ {
+			for i := range size {
 				state = state*1664525 + 1013904223
 
 				switch pattern {
@@ -154,13 +154,13 @@ func TestHuffman1(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for i := 0; i < 256; i++ {
+	for range 256 {
 		if _, err = EncodeAlphabet(obs, nil); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		WriteVarInt(obs, 8)
 	}
 
@@ -571,7 +571,7 @@ func TestFPAQCodecSpecificPatterns(t *testing.T) {
 			name: "FPAQ_AllByteValues",
 			input: func() []byte {
 				res := make([]byte, 256)
-				for i := 0; i < 256; i++ {
+				for i := range 256 {
 					res[i] = byte(i)
 				}
 				return res
@@ -915,7 +915,7 @@ func TestTPAQCodecSpecificPatterns(t *testing.T) {
 			name: "TPAQ_AllByteValues",
 			input: func() []byte {
 				res := make([]byte, 256)
-				for i := 0; i < 256; i++ {
+				for i := range 256 {
 					res[i] = byte(i)
 				}
 				return res
@@ -1096,7 +1096,7 @@ func TestANS1ImplicitContext(t *testing.T) {
 	alphabet := []int{1}
 
 	// Exercise both freshly allocated tables and tables from an earlier chunk.
-	for warm := 0; warm < 2; warm++ {
+	for warm := range 2 {
 		bufferStream := internal.NewBufferStream()
 		obs, err := bitstream.NewDefaultOutputBitStream(bufferStream, 16384)
 
@@ -1132,7 +1132,7 @@ func TestANS1ImplicitContext(t *testing.T) {
 
 		WriteVarInt(obs, 8)
 
-		for i := 0; i < 4; i++ {
+		for range 4 {
 			obs.WriteBits(1<<15, 32)
 		}
 
@@ -1308,21 +1308,21 @@ func testEntropyVersionCorrectness(codecName string, version uint, verbose bool)
 		{name: "empty_input", input: []byte{}, ii: 20},
 		{name: "all_256_byte_values", input: func() []byte {
 			v := make([]byte, 256)
-			for i := 0; i < 256; i++ {
+			for i := range 256 {
 				v[i] = byte(i)
 			}
 			return v
 		}(), ii: 21},
 		{name: "single_byte_repeated_1024_times_42", input: func() []byte {
 			v := make([]byte, 1024)
-			for i := 0; i < 1024; i++ {
+			for i := range 1024 {
 				v[i] = byte(42)
 			}
 			return v
 		}(), ii: 22},
 		{name: "alternating_AB_1024_bytes", input: func() []byte {
 			v := make([]byte, 1024)
-			for i := 0; i < 1024; i++ {
+			for i := range 1024 {
 				if i%2 == 0 {
 					v[i] = byte('A')
 				} else {
@@ -1333,7 +1333,7 @@ func testEntropyVersionCorrectness(codecName string, version uint, verbose bool)
 		}(), ii: 23},
 		{name: "random_data_4096_bytes", input: func() []byte {
 			v := make([]byte, 4096)
-			for i := 0; i < 4096; i++ {
+			for i := range 4096 {
 				v[i] = byte(rng.Intn(256))
 			}
 			return v
@@ -1472,7 +1472,7 @@ func strRepeat(s string, count int) string {
 		return ""
 	}
 	var res []byte
-	for i := 0; i < count; i++ {
+	for range count {
 		res = append(res, s...)
 	}
 	return string(res)
@@ -1536,7 +1536,7 @@ func TestCMCodecSpecificPatterns(t *testing.T) {
 			name: "AllByteValues",
 			input: func() []byte {
 				res := make([]byte, 256)
-				for i := 0; i < 256; i++ {
+				for i := range 256 {
 					res[i] = byte(i)
 				}
 				return res

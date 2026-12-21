@@ -35,7 +35,7 @@ func TestUTFCodecWidthsAndCapacities(t *testing.T) {
 	}
 	for _, symbols := range []int{127, 128, 129, 255, 256} {
 		var alphabet []byte
-		for i := 0; i < symbols; i++ {
+		for i := range symbols {
 			alphabet = utf8.AppendRune(alphabet, rune(0x800+i))
 		}
 		cases = append(cases, struct {
@@ -148,7 +148,7 @@ func TestUTFCodecMalformedDictionaryAndAliases(t *testing.T) {
 
 func TestUTFCodecMalformedTwoByteAliases(t *testing.T) {
 	var alphabet []byte
-	for i := 0; i < 129; i++ {
+	for i := range 129 {
 		alphabet = utf8.AppendRune(alphabet, rune(0x800+i))
 	}
 	input := bytes.Repeat(alphabet, 64)

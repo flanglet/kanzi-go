@@ -54,7 +54,7 @@ func NewCMPredictor(ctx *map[string]any) (*CMPredictor, error) {
 
 	this.isBsVersion3 = bsVersion < 4
 
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		this.counter1[i] = make([]int32, 257)
 		this.counter2[i+i] = make([]int32, 17)
 		this.counter2[i+i+1] = make([]int32, 17)
@@ -63,7 +63,7 @@ func NewCMPredictor(ctx *map[string]any) (*CMPredictor, error) {
 			this.counter1[i][j] = _CM_PSCALE >> 1
 		}
 
-		for j := 0; j < 16; j++ {
+		for j := range 16 {
 			this.counter2[i+i][j] = int32(j << 12)
 			this.counter2[i+i+1][j] = int32(j << 12)
 		}

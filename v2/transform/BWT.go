@@ -423,7 +423,7 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count, chunks int) (uint, uint,
 
 		ptr := buckets[c:]
 
-		for d := 0; d < 256; d++ {
+		for d := range 256 {
 			val := ptr[d<<8]
 			ptr[d<<8] = sum
 			sum += val
@@ -449,7 +449,7 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count, chunks int) (uint, uint,
 	// pre-decrement freqs[c] for all c > cP so src[p] needs no branch.
 	cP := 255
 
-	for c := 0; c < 256; c++ {
+	for c := range 256 {
 		endC := count + 1
 		if c < 255 {
 			endC = freqs[c+1]
@@ -467,7 +467,7 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count, chunks int) (uint, uint,
 
 	skipP := pIdx
 
-	for i := 0; i < pIdx; i++ {
+	for i := range pIdx {
 		c := int(src[i])
 		p := freqs[c]
 		freqs[c]++
@@ -499,7 +499,7 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count, chunks int) (uint, uint,
 		buckets[idx]++
 	}
 
-	for c := 0; c < 256; c++ {
+	for c := range 256 {
 		c256 := c << 8
 
 		for d := 0; d < c; d++ {
@@ -527,16 +527,14 @@ func (this *BWT) inverseBiPSIv2(src, dst []byte, count, chunks int) (uint, uint,
 	jobsPerTask, _ := internal.ComputeJobsPerTask(make([]uint, nbTasks), uint(chunks), uint(nbTasks))
 	var wg sync.WaitGroup
 
-	for j, c := 0, 0; j < nbTasks; j++ {
-		wg.Add(1)
-		start := c * ckSize
+	first := 0
 
-		go func(dst []byte, buckets []int, fastBits []uint16, indexes []uint, total, start, ckSize, firstChunk, lastChunk int) {
-			this.inverseBiPSIv2Task(dst, buckets, fastBits, indexes, total, start, ckSize, firstChunk, lastChunk)
-			wg.Done()
-		}(dst, buckets[:], fastBits, this.primaryIndexes[:], count, start, ckSize, c, c+int(jobsPerTask[j]))
-
-		c += int(jobsPerTask[j])
+	for _, jobs := range jobsPerTask {
+		start, end := first, first+int(jobs)
+		wg.Go(func() {
+			this.inverseBiPSIv2Task(dst, buckets[:], fastBits, this.primaryIndexes[:], count, start*ckSize, ckSize, start, end)
+		})
+		first = end
 	}
 
 	wg.Wait()

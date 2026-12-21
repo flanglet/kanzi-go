@@ -228,7 +228,7 @@ func GetName(functionType uint64) (string, error) {
 	var name string
 	var err error
 
-	for i := uint(0); i < 8; i++ {
+	for i := range uint(8) {
 		t := (functionType >> (_BFF_MAX_SHIFT - _BFF_ONE_SHIFT*i)) & _BFF_MASK
 
 		if t == NONE_TYPE {

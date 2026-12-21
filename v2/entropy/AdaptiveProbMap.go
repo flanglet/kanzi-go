@@ -137,7 +137,7 @@ func newFastLogisticAdaptiveProbMap(n, rate uint) (*FastLogisticAdaptiveProbMap,
 	this.data = make([]uint16, size)
 	this.rate = rate
 
-	for j := 0; j < 32; j++ {
+	for j := range 32 {
 		this.data[j] = uint16(internal.Squash((j-16)<<7) << 4)
 	}
 

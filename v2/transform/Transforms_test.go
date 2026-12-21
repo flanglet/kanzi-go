@@ -140,10 +140,10 @@ func TestFSDBucketedRoundTrip(t *testing.T) {
 	const size = 2 * dist * bucketLength
 	data := make([]byte, size)
 
-	for lane := 0; lane < dist; lane++ {
+	for lane := range dist {
 		value := lane*37 + 17
 
-		for sample := 0; sample < size/dist; sample++ {
+		for sample := range size / dist {
 			data[sample*dist+lane] = byte(value)
 
 			if (sample*17+lane*13)%5 == 0 {
@@ -180,7 +180,7 @@ func TestFSDBucketedRoundTrip(t *testing.T) {
 	for tileStart := 0; tileStart < size; tileStart += tileLength {
 		tileEnd := min(tileStart+tileLength, size)
 
-		for lane := 0; lane < dist; lane++ {
+		for lane := range dist {
 			firstPos := tileStart + lane
 
 			if tileStart == 0 {
@@ -437,11 +437,11 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 		var vocab bytes.Buffer
 		vocab.Grow(1024 * 256)
 
-		for pass := 0; pass < 2; pass++ {
-			for w := 0; w < 18000; w++ {
+		for range 2 {
+			for w := range 18000 {
 				var word [7]byte
 				n := w
-				for k := 0; k < 5; k++ {
+				for k := range 5 {
 					word[k] = byte('a' + (n % 26))
 					n /= 26
 				}
@@ -506,11 +506,11 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 		vocab.Grow(1024 * 256)
 		escChars := [6]byte{0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F}
 
-		for pass := 0; pass < 2; pass++ {
-			for w := 0; w < 22000; w++ {
+		for pass := range 2 {
+			for w := range 22000 {
 				var word [7]byte
 				n := w
-				for k := 0; k < 5; k++ {
+				for k := range 5 {
 					word[k] = byte('a' + (n % 26))
 					n /= 26
 				}
@@ -557,7 +557,7 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 func TestROLZInverseLiteralOnlyChunkAfterCompressedChunk(t *testing.T) {
 	input := bytes.Repeat([]byte{'A'}, _ROLZ_CHUNK_SIZE)
 
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		input = append(input, byte(i))
 	}
 
@@ -690,7 +690,7 @@ func generateTransformTestCases(transformName string) []transformTestCase {
 	testCases = append(testCases, transformTestCase{name: "TwoDifferentBytesAB", inputData: []byte{'A', 'B'}, rng: defaultRng})
 
 	allByteValues := make([]byte, 256)
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		allByteValues[i] = byte(i)
 	}
 	testCases = append(testCases, transformTestCase{name: "All256ByteValues", inputData: allByteValues, rng: defaultRng})
@@ -759,10 +759,7 @@ func generateTransformTestCases(transformName string) []transformTestCase {
 				length = 1
 			}
 			val := byte(rng.Intn(currentRngNext))
-			end := idx + length
-			if end > len(inputNext) {
-				end = len(inputNext)
-			}
+			end := min(idx+length, len(inputNext))
 			for j := idx; j < end; j++ {
 				inputNext[j] = val
 			}
@@ -975,18 +972,9 @@ func testTransformCorrectness(transformName string, t *testing.T) {
 				}
 			} else {
 				t_run.Errorf("Data mismatch after inverse transform %s at index %v. Original: %v, Decoded: %v", transformName, idx, input[idx], reverse[idx])
-				start := idx - 5
-				if start < 0 {
-					start = 0
-				}
-				endOrig := idx + 5
-				if endOrig > len(input) {
-					endOrig = len(input)
-				}
-				endRev := idx + 5
-				if endRev > len(reverse) {
-					endRev = len(reverse)
-				}
+				start := max(idx-5, 0)
+				endOrig := min(idx+5, len(input))
+				endRev := min(idx+5, len(reverse))
 
 				if testing.Verbose() {
 					fmt.Printf("Original around %d: %v ", idx, input[start:endOrig])
@@ -1092,14 +1080,8 @@ func runSpecificTransformTest(t *testing.T, tc specificTransformTestCase) {
 						fmt.Printf("First mismatch at index %d: Expected %v, Got %v ", i, input[i], reverse[i])
 					}
 
-					start := i - 10
-					if start < 0 {
-						start = 0
-					}
-					end := i + 10
-					if end > len(input) {
-						end = len(input)
-					}
+					start := max(i-10, 0)
+					end := min(i+10, len(input))
 					if testing.Verbose() {
 						fmt.Printf("Expected around mismatch: %v ", input[start:end])
 						fmt.Printf("Got around mismatch:      %v ", reverse[start:end])
@@ -1378,7 +1360,7 @@ func makeUTFInput(size int) []byte {
 	input := make([]byte, size)
 	n := size / 2
 
-	for i := 0; i < n; i++ {
+	for i := range n {
 		input[2*i] = 0xC3
 		input[2*i+1] = 0xA9 // "é"
 	}
@@ -1543,13 +1525,13 @@ func TestLZPX(t *testing.T) {
 
 		seed := uint32(1)
 
-		for mode := 0; mode < 4; mode++ {
+		for mode := range 4 {
 			for _, size := range sizes {
 				src := make([]byte, size)
 				enc := make([]byte, size)
 				dec := make([]byte, size)
 
-				for i := 0; i < size; i++ {
+				for i := range size {
 					seed = seed*1664525 + 1013904223
 
 					switch mode {
@@ -1619,7 +1601,7 @@ func TestLZPX(t *testing.T) {
 		t.Fatalf("LZPX non-default minMatch failed: written=%d err=%v", decWritten, err)
 	}
 
-	for i := 0; i < 9; i++ {
+	for i := range 9 {
 		if decoded[i] != 'a' {
 			t.Fatalf("LZPX non-default minMatch mismatch at %d: %d", i, decoded[i])
 		}

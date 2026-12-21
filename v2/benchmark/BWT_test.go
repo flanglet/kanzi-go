@@ -73,9 +73,8 @@ func benchmarkBWTRoundTrip(b *testing.B, isBWT bool, size int) {
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(buf1)))
-	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		if _, _, err = tf.Forward(buf1, buf2); err != nil {
 			b.Fatalf("forward failed: %v", err)
 		}

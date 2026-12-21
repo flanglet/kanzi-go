@@ -472,7 +472,7 @@ func computeInPlaceSizesPhase1(data []int) {
 	for s, r, t := 0, 0, 0; t < n-1; t++ {
 		sum := 0
 
-		for i := 0; i < 2; i++ {
+		for range 2 {
 			if s >= n || (r < t && data[r] < data[s]) {
 				sum += data[r]
 				data[r] = t
@@ -514,7 +514,7 @@ func computeInPlaceSizesPhase2(data []int) int {
 		internalNodesAtLevel := levelTop - k
 		leavesAtLevel := totalNodesAtLevel - internalNodesAtLevel
 
-		for j := 0; j < leavesAtLevel; j++ {
+		for range leavesAtLevel {
 			i--
 			data[i] = depth
 		}
@@ -602,11 +602,11 @@ func (this *HuffmanEncoder) writeOrder1(block []byte) (int, error) {
 		clear(this.freqs)
 		fragSize := sizeChunk / 4
 
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			internal.ComputeHistogram(src[j*fragSize:(j+1)*fragSize], this.freqs, false, false)
 		}
 
-		for ctx := 0; ctx < _HUF_ORDER1_CONTEXTS; ctx++ {
+		for ctx := range _HUF_ORDER1_CONTEXTS {
 			base := ctx << 8
 			freqs := this.freqs[base : base+256]
 			hasSymbol := false
@@ -645,7 +645,7 @@ func (this *HuffmanEncoder) writeOrder1(block []byte) (int, error) {
 		fragSize4 := fragSize &^ 3
 
 		for i := 0; i < fragSize4; i += 4 {
-			for j := 0; j < 4; j++ {
+			for j := range 4 {
 				base := j*fragSize + i
 				s0, s1, s2, s3 := int(src[base]), int(src[base+1]), int(src[base+2]), int(src[base+3])
 				c0 := this.codesOrder1[(prevs[j]<<8)|s0]
@@ -667,7 +667,7 @@ func (this *HuffmanEncoder) writeOrder1(block []byte) (int, error) {
 			}
 		}
 
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			prev, state, bits, pos := prevs[j], states[j], pendingBits[j], positions[j]
 			fragStart := j * fragSize
 			fragEnd := fragStart + fragSize
@@ -694,11 +694,11 @@ func (this *HuffmanEncoder) writeOrder1(block []byte) (int, error) {
 			}
 		}
 
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			WriteVarInt(this.bitstream, nbBits[j])
 		}
 
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			this.bitstream.WriteArray(this.buffer[j*stride:], uint(nbBits[j]))
 		}
 
@@ -719,7 +719,7 @@ func (this *HuffmanEncoder) encodeChunk(block []byte, count int) {
 	szBuf := len(this.buffer) / 4
 
 	// Encode chunk
-	for j := 0; j < 4; j++ {
+	for j := range 4 {
 		src := block[j*szFrag:]
 		buf := this.buffer[j*szBuf:]
 		c := this.codes
@@ -881,7 +881,7 @@ func newHuffmanDecoder(bs kanzi.InputBitStream, ctx *map[string]any, order int, 
 	}
 
 	// Default lengths & canonical codes
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		this.sizes[i] = 8
 		this.codes[i] = uint16(i)
 	}
@@ -1107,7 +1107,7 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 			continue
 		}
 
-		for ctx := 0; ctx < _HUF_ORDER1_CONTEXTS; ctx++ {
+		for ctx := range _HUF_ORDER1_CONTEXTS {
 			count, err := this.readLengths()
 
 			if err != nil {
@@ -1126,7 +1126,7 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 
 			prevEnd := 0
 
-			for i := 0; i < count; i++ {
+			for i := range count {
 				sym := this.alphabet[i]
 				length := int(this.sizes[sym])
 				width := 1 << (_HUF_MAX_SYMBOL_SIZE_V4 - length)
@@ -1154,7 +1154,7 @@ func (this *HuffmanDecoder) decodeOrder1(block []byte) (int, error) {
 		fragSize := sizeChunk / 4
 		var nbBits [4]uint32
 
-		for j := 0; j < 4; j++ {
+		for j := range 4 {
 			nbBits[j] = ReadVarInt(this.bitstream)
 
 			if nbBits[j] < uint32(fragSize) || uint64(nbBits[j]) > uint64(fragSize)*_HUF_MAX_SYMBOL_SIZE_V4 {

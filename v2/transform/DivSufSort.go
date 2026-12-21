@@ -154,7 +154,7 @@ func (this *DivSufSort) constructSuffixArray(bucketA, bucketB []int32, n, m int3
 	k++
 
 	// Scan the suffix array from left to right.
-	for i := int32(0); i < n; i++ {
+	for i := range n {
 		s := this.sa[i]
 
 		if s <= 0 {
@@ -191,7 +191,7 @@ func (this *DivSufSort) ComputeBWT(src, dst []byte, bwt []int32, indexes []uint,
 	pIdx := this.constructBWT(this.bucketA[:], this.bucketB[:], length, m, indexes, int32(idxCount))
 	dst[0] = src[length-1]
 
-	for i := int32(0); i < pIdx; i++ {
+	for i := range pIdx {
 		dst[i+1] = byte(bwt[i])
 	}
 
@@ -645,11 +645,7 @@ func (this *DivSufSort) ssCompare4(pa, pb, p2, depth int32) int {
 func (this *DivSufSort) compareBytes(p1, end1, p2, end2 int32) int {
 	len1 := end1 - p1
 	len2 := end2 - p2
-	common := len1
-
-	if len2 < common {
-		common = len2
-	}
+	common := min(len2, len1)
 
 	if common >= 16 {
 		return bytes.Compare(this.buffer[p1:end1], this.buffer[p2:end2])
@@ -893,11 +889,7 @@ func (this *DivSufSort) ssSwapMerge(pa, first, middle, last, buf, bufSize, depth
 		m := int32(0)
 		var length int32
 
-		if middle-first < last-middle {
-			length = middle - first
-		} else {
-			length = last - middle
-		}
+		length = min(middle-first, last-middle)
 
 		for half := length >> 1; length > 0; length, half = half, half>>1 {
 			if this.ssCompare3(pa+getIndex(arr[middle+m+half]), pa+getIndex(arr[middle-m-half-1]), depth) < 0 {
@@ -1376,7 +1368,7 @@ func (this *DivSufSort) ssMultiKeyIntroSort(pa, first, last, depth int32) {
 			minC := byte(255)
 			maxC := byte(0)
 
-			for i := 0; i < n; i++ {
+			for i := range n {
 				k := buf1[buf2[sa[i]]]
 				this.ssKeys[i] = k
 				counts[k]++
@@ -1410,7 +1402,7 @@ func (this *DivSufSort) ssMultiKeyIntroSort(pa, first, last, depth int32) {
 				sum += counts[c]
 			}
 
-			for i := 0; i < n; i++ {
+			for i := range n {
 				k := this.ssKeys[i]
 				this.ssTmp[pos[k]] = sa[i]
 				pos[k]++
@@ -2079,11 +2071,7 @@ func (this *DivSufSort) trPartition(isad, first, middle, last, v int32) (int32, 
 
 	if a <= d {
 		c = b - 1
-		s := a - first
-
-		if s > b-a {
-			s = b - a
-		}
+		s := min(a-first, b-a)
 
 		for e, f := first, b-s; s > 0; s-- {
 			this.sa[e], this.sa[f] = this.sa[f], this.sa[e]

@@ -686,7 +686,7 @@ func TestInputBitStreamDefersReadErrorUntilBufferedBytesAreConsumed(t *testing.T
 		t.Fatalf("ReadBit()=%d, want 1", got)
 	}
 
-	for i := 0; i < 7; i++ {
+	for range 7 {
 		if got := ibs.ReadBit(); got != 0 {
 			t.Fatalf("ReadBit()=%d, want 0", got)
 		}
@@ -714,7 +714,7 @@ func TestInputBitStreamHasMoreToReadKeepsSingleBufferedByte(t *testing.T) {
 		t.Fatalf("create input bitstream: %v", err)
 	}
 
-	for i := 0; i < 2; i++ {
+	for range 2 {
 		more, err := ibs.HasMoreToRead()
 
 		if more != true || err != nil {
@@ -744,7 +744,7 @@ func TestInputBitStreamHasMoreToReadDefersEOFUntilBufferedBytesAreConsumed(t *te
 		t.Fatalf("ReadBit()=%d, want 1", got)
 	}
 
-	for i := 0; i < 6; i++ {
+	for range 6 {
 		more, err = ibs.HasMoreToRead()
 
 		if more != true || err != nil {

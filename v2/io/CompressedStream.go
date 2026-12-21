@@ -20,6 +20,8 @@ package io
 import (
 	"fmt"
 	"io"
+	"maps"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,7 +83,7 @@ func newOrderedGate(blockID *int32) *orderedGate {
 }
 
 func (this *orderedGate) waitFor(previousBlockID int32) bool {
-	for i := 0; i < _ORDERED_GATE_SPIN_COUNT; i++ {
+	for range _ORDERED_GATE_SPIN_COUNT {
 		blockID := atomic.LoadInt32(this.blockID)
 
 		if blockID == _CANCEL_TASKS_ID {
@@ -247,10 +249,10 @@ type Writer struct {
 	inputSize     int64
 	obs           kanzi.OutputBitStream
 	streamCloser  io.Closer
-	initialized   int32
-	closing       int32
-	closed        int32
-	finalized     int32
+	initialized   atomic.Bool
+	closing       atomic.Bool
+	closed        atomic.Bool
+	finalized     atomic.Bool
 	blockID       int32
 	jobs          int
 	available     int
@@ -269,7 +271,6 @@ type encodingTask struct {
 	blockEntropyType   uint32
 	currentBlockID     int32
 	gate               *orderedGate
-	wg                 *sync.WaitGroup
 	listeners          []kanzi.Listener
 	obs                kanzi.OutputBitStream
 	ctx                map[string]any
@@ -496,7 +497,7 @@ func (this *Writer) RemoveListener(bl kanzi.Listener) bool {
 }
 
 func (this *Writer) writeHeader() *IOError {
-	if this.headless == true || atomic.SwapInt32(&this.initialized, 1) != 0 {
+	if this.headless || this.initialized.Swap(true) {
 		return nil
 	}
 
@@ -591,7 +592,7 @@ func (this *Writer) writeHeader() *IOError {
 // Returns the number of bytes written from block (0 <= n <= len(block)) and
 // any error encountered that caused the write to stop early.
 func (this *Writer) Write(block []byte) (int, error) {
-	if atomic.LoadInt32(&this.closed) == 1 || atomic.LoadInt32(&this.closing) == 1 {
+	if this.closed.Load() || this.closing.Load() {
 		return 0, &IOError{msg: "Stream closed", code: kanzi.ERR_WRITE_FILE}
 	}
 
@@ -649,27 +650,27 @@ func (this *Writer) Write(block []byte) (int, error) {
 // a final empty block and releases resources.
 // Close makes the bitstream unavailable for further writes. Idempotent.
 func (this *Writer) Close() error {
-	if atomic.LoadInt32(&this.closed) == 1 {
+	if this.closed.Load() {
 		return nil
 	}
 
-	if atomic.LoadInt32(&this.finalized) == 0 {
-		if atomic.CompareAndSwapInt32(&this.closing, 0, 1) == false {
-			if atomic.LoadInt32(&this.finalized) == 0 {
+	if !this.finalized.Load() {
+		if !this.closing.CompareAndSwap(false, true) {
+			if !this.finalized.Load() {
 				return &IOError{msg: "Stream closed", code: kanzi.ERR_WRITE_FILE}
 			}
 		} else {
 			if err := this.processBlock(); err != nil {
-				atomic.StoreInt32(&this.closing, 0)
+				this.closing.Store(false)
 				return err
 			}
 
 			// Write end block of size 0
 			if err := this.writeEndBlock(); err != nil {
-				atomic.StoreInt32(&this.closing, 0)
+				this.closing.Store(false)
 				return err
 			}
-			atomic.StoreInt32(&this.finalized, 1)
+			this.finalized.Store(true)
 		}
 	}
 
@@ -685,7 +686,7 @@ func (this *Writer) Close() error {
 		this.streamCloser = nil
 	}
 
-	atomic.StoreInt32(&this.closed, 1)
+	this.closed.Store(true)
 
 	// Release resources
 	for i := range this.buffers {
@@ -729,32 +730,23 @@ func (this *Writer) processBlock() error {
 	// Each queued block occupies the corresponding input buffer.
 	nbTasks := 1 + (this.available-1)/this.blockSize
 	jobsPerTask, _ := internal.ComputeJobsPerTask(make([]uint, nbTasks), uint(this.jobs), uint(nbTasks))
-	listeners := append([]kanzi.Listener(nil), this.listeners...)
-	wg := sync.WaitGroup{}
+	listeners := slices.Clone(this.listeners)
+	var wg sync.WaitGroup
 	results := make([]encodingTaskResult, nbTasks)
 	firstID := this.blockID
 	gate := newOrderedGate(&this.blockID)
 
 	// Invoke as many go routines as required
-	for taskID := 0; taskID < nbTasks; taskID++ {
-		dataLength := this.available
-
-		if dataLength > this.blockSize {
-			dataLength = this.blockSize
-		}
+	for taskID := range nbTasks {
+		dataLength := min(this.available, this.blockSize)
 
 		if dataLength == 0 {
 			break
 		}
 
-		copyCtx := make(map[string]any)
-
-		for k, v := range this.ctx {
-			copyCtx[k] = v
-		}
+		copyCtx := maps.Clone(this.ctx)
 
 		copyCtx["jobs"] = jobsPerTask[taskID]
-		wg.Add(1)
 		this.available -= dataLength
 
 		task := encodingTask{
@@ -767,13 +759,12 @@ func (this *Writer) processBlock() error {
 			blockEntropyType:   this.entropyType,
 			currentBlockID:     firstID + int32(taskID) + 1,
 			gate:               gate,
-			wg:                 &wg,
 			obs:                this.obs,
 			listeners:          listeners,
 			ctx:                copyCtx}
 
 		// Invoke the tasks concurrently
-		go task.encode(&results[taskID])
+		wg.Go(func() { task.encode(&results[taskID]) })
 	}
 
 	// Wait for completion of all tasks
@@ -829,8 +820,6 @@ func (this *encodingTask) encode(res *encodingTaskResult) {
 		} else {
 			this.gate.complete(this.currentBlockID-1, this.currentBlockID)
 		}
-
-		this.wg.Done()
 	}()
 
 	hashType := kanzi.EVT_HASH_NONE
@@ -1213,8 +1202,8 @@ type Reader struct {
 	readErr         error
 	ibs             kanzi.InputBitStream
 	streamCloser    io.Closer
-	initialized     int32
-	closed          int32
+	initialized     atomic.Bool
+	closed          atomic.Bool
 	blockID         int32
 	jobs            int
 	bufferThreshold int
@@ -1237,7 +1226,6 @@ type decodingTask struct {
 	blockEntropyType   uint32
 	currentBlockID     int32
 	gate               *orderedGate
-	wg                 *sync.WaitGroup
 	listeners          []kanzi.Listener
 	ibs                kanzi.InputBitStream
 	bsVersion          uint
@@ -1518,7 +1506,7 @@ func (this *Reader) RemoveListener(bl kanzi.Listener) bool {
 
 // Use a named return value to update the error in the defer function (after return is executed)
 func (this *Reader) readHeader() (err error) {
-	if this.headless == true || atomic.SwapInt32(&this.initialized, 1) != 0 {
+	if this.headless || this.initialized.Swap(true) {
 		return nil
 	}
 
@@ -1534,7 +1522,7 @@ func (this *Reader) readHeader() (err error) {
 		}
 
 		if err != nil {
-			atomic.StoreInt32(&this.initialized, 0)
+			this.initialized.Store(false)
 		}
 	}()
 
@@ -1734,7 +1722,7 @@ func (this *Reader) readHeader() (err error) {
 // Close reads the buffered data from the reader and releases resources.
 // Close makes the bitstream unavailable for further reads. Idempotent
 func (this *Reader) Close() error {
-	if atomic.SwapInt32(&this.closed, 1) == 1 {
+	if this.closed.Swap(true) {
 		return nil
 	}
 
@@ -1764,7 +1752,7 @@ func (this *Reader) Close() error {
 // Returns the number of bytes read (0 <= n <= len(block)) and any error encountered.
 // io.EOF is returned when the end of stream is reached.
 func (this *Reader) Read(block []byte) (int, error) {
-	if atomic.LoadInt32(&this.closed) == 1 {
+	if this.closed.Load() {
 		return 0, &IOError{msg: "Stream closed", code: kanzi.ERR_READ_FILE}
 	}
 
@@ -1880,21 +1868,15 @@ func (this *Reader) processBlock() (int64, error) {
 
 	for {
 		results := make([]decodingTaskResult, nbTasks)
-		wg := sync.WaitGroup{}
+		var wg sync.WaitGroup
 		firstID := this.blockID
 		gate := newOrderedGate(&this.blockID)
 
 		// Invoke as many go routines as required
-		for taskID := 0; taskID < nbTasks; taskID++ {
-			copyCtx := make(map[string]any)
-
-			for k, v := range this.ctx {
-				copyCtx[k] = v
-			}
+		for taskID := range nbTasks {
+			copyCtx := maps.Clone(this.ctx)
 
 			copyCtx["jobs"] = jobsPerTask[taskID]
-			results[taskID] = decodingTaskResult{}
-			wg.Add(1)
 
 			task := decodingTask{
 				iBuffer:            &this.buffers[taskID],
@@ -1906,14 +1888,13 @@ func (this *Reader) processBlock() (int64, error) {
 				blockEntropyType:   this.entropyType,
 				currentBlockID:     firstID + int32(taskID) + 1,
 				gate:               gate,
-				wg:                 &wg,
 				listeners:          listeners,
 				ibs:                this.ibs,
 				bsVersion:          this.bsVersion,
 				ctx:                copyCtx}
 
 			// Invoke the tasks concurrently
-			go task.decode(&results[taskID])
+			wg.Go(func() { task.decode(&results[taskID]) })
 		}
 
 		// Wait for completion of all tasks
@@ -2057,7 +2038,7 @@ func (this *decodingTask) readBlockHeader(ibs kanzi.InputBitStream, bsVersion ui
 
 	preTransformLength := uint32(0)
 
-	for i := uint(0); i < dataSize; i++ {
+	for range dataSize {
 		value := byte(ibs.ReadBits(8))
 		header.bytes[idx] = value
 		idx++
@@ -2121,8 +2102,6 @@ func (this *decodingTask) decode(res *decodingTaskResult) {
 		} else {
 			this.gate.complete(this.currentBlockID-1, this.currentBlockID)
 		}
-
-		this.wg.Done()
 	}()
 
 	// Serialize reads from the shared bitstream in block order.
@@ -2198,11 +2177,7 @@ func (this *decodingTask) decode(res *decodingTaskResult) {
 		blockHeaderSize = len(blockHeader.bytes)
 	}
 
-	maxL := r
-
-	if int(this.blockLength) > r {
-		maxL = int(this.blockLength)
-	}
+	maxL := max(int(this.blockLength), r)
 
 	if len(data) < maxL {
 		data = make([]byte, maxL)

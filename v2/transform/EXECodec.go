@@ -784,7 +784,7 @@ func detectExeType(src []byte, codeStart, codeEnd *int) byte {
 
 	for i := *codeStart; i < *codeEnd; i++ {
 		if i&3 == 0 && *codeEnd-i >= 8 && !exeHasSpecial(binary.LittleEndian.Uint64(src[i:])) {
-			for j := 0; j < 8; j++ {
+			for j := range 8 {
 				histo[src[i+j]]++
 			}
 			for j := 0; j < 8; j += 4 {
@@ -904,18 +904,14 @@ func parseExeHeader(src []byte, magic uint, arch, codeStart, codeEnd *int) bool 
 				foundCodeSection := false
 
 				// Map BaseOfCode (an RVA) to the corresponding bytes on disk.
-				for i := 0; i < numSections; i++ {
+				for i := range numSections {
 					section := int(sectionTable) + i*40
 					virtualSize := binary.LittleEndian.Uint32(src[section+8:])
 					virtualAddress := binary.LittleEndian.Uint32(src[section+12:])
 					rawSize := binary.LittleEndian.Uint32(src[section+16:])
 					rawOffset := binary.LittleEndian.Uint32(src[section+20:])
 					characteristics := binary.LittleEndian.Uint32(src[section+36:])
-					virtualSpan := virtualSize
-
-					if rawSize > virtualSpan {
-						virtualSpan = rawSize
-					}
+					virtualSpan := max(rawSize, virtualSize)
 
 					virtualEnd := uint64(virtualAddress) + uint64(virtualSpan)
 
@@ -985,7 +981,7 @@ func parseExeHeader(src []byte, magic uint, arch, codeStart, codeEnd *int) bool 
 						return false
 					}
 
-					for i := 0; i < nbEntries; i++ {
+					for i := range nbEntries {
 						startEntry := posSection + int64(i)*int64(szEntry)
 
 						if startEntry > int64(count)-0x28 {
@@ -1012,7 +1008,7 @@ func parseExeHeader(src []byte, magic uint, arch, codeStart, codeEnd *int) bool 
 						return false
 					}
 
-					for i := 0; i < nbEntries; i++ {
+					for i := range nbEntries {
 						startEntry := posSection + int64(i)*int64(szEntry)
 
 						if startEntry > int64(count)-0x18 {
@@ -1044,7 +1040,7 @@ func parseExeHeader(src []byte, magic uint, arch, codeStart, codeEnd *int) bool 
 						return false
 					}
 
-					for i := 0; i < nbEntries; i++ {
+					for i := range nbEntries {
 						startEntry := posSection + int64(i)*int64(szEntry)
 
 						if startEntry > int64(count)-0x28 {
@@ -1071,7 +1067,7 @@ func parseExeHeader(src []byte, magic uint, arch, codeStart, codeEnd *int) bool 
 						return false
 					}
 
-					for i := 0; i < nbEntries; i++ {
+					for i := range nbEntries {
 						startEntry := posSection + int64(i)*int64(szEntry)
 
 						if startEntry > int64(count)-0x18 {

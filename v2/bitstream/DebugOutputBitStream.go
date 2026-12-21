@@ -131,7 +131,7 @@ func (this *DebugOutputBitStream) WriteBits(bits uint64, length uint) uint {
 func (this *DebugOutputBitStream) WriteArray(bits []byte, count uint) uint {
 	res := this.delegate.WriteArray(bits, count)
 
-	for i := uint(0); i < count; i++ {
+	for i := range count {
 		bit := (bits[i>>3] >> (7 - (i & 7))) & 1
 		this.current <<= 1
 		this.current |= byte(bit)

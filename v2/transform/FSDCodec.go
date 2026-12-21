@@ -94,7 +94,7 @@ func fsdAddBytesSwar64(a, b uint64) uint64 {
 }
 
 func fsdSampleHistograms(src []byte, count10, count5 int, histo *[7][256]int) {
-	for s := 0; s < 3; s++ {
+	for s := range 3 {
 		in := src[s*(2*count5):]
 		i := count10
 		p16 := binary.LittleEndian.Uint32(in[i-16:])
@@ -165,7 +165,7 @@ func fsdForwardBucketed(src, dst []byte, dstIdx, dist int) int {
 			firstStart += dist
 		}
 		cur := dstIdx
-		for lane := 0; lane < dist; lane++ {
+		for lane := range dist {
 			outs[lane] = cur
 			fp := firstStart + lane
 			if fp < tileEnd {
@@ -446,7 +446,7 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 		histo[1][out1[oi]]++
 		histo[2][out2[oi]]++
 	}
-	for b := 0; b < 256; b++ {
+	for b := range 256 {
 		histo[1][b] += histo[2][b]
 	}
 
@@ -516,7 +516,7 @@ func (this *FSDCodec) Inverse(src, dst []byte) (uint, uint, error) {
 	}
 
 	// Emit first bytes
-	for i := 0; i < dist; i++ {
+	for range dist {
 		dst[dstIdx] = src[srcIdx]
 		dstIdx++
 		srcIdx++
@@ -532,7 +532,7 @@ func (this *FSDCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		if coding == _FSD_DELTA_CODING {
 			for tileStart := 0; tileStart < dataLength; tileStart += tileLength {
 				tileEnd := tileStart + min(tileLength, dataLength-tileStart)
-				for lane := 0; lane < dist; lane++ {
+				for lane := range dist {
 					pos := tileStart + lane
 					if tileStart == 0 {
 						pos += dist
@@ -566,7 +566,7 @@ func (this *FSDCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		} else {
 			for tileStart := 0; tileStart < dataLength; tileStart += tileLength {
 				tileEnd := tileStart + min(tileLength, dataLength-tileStart)
-				for lane := 0; lane < dist; lane++ {
+				for lane := range dist {
 					firstPos := tileStart + lane
 					if tileStart == 0 {
 						firstPos += dist

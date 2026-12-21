@@ -54,7 +54,7 @@ func EncodeAlphabet(obs kanzi.OutputBitStream, alphabet []int) (int, error) {
 		obs.WriteBit(_PARTIAL_ALPHABET)
 		masks := [32]byte{}
 
-		for i := 0; i < count; i++ {
+		for i := range count {
 			masks[alphabet[i]>>3] |= (1 << uint8(alphabet[i]&7))
 		}
 
@@ -83,7 +83,7 @@ func DecodeAlphabet(ibs kanzi.InputBitStream, alphabet []int) (int, error) {
 		}
 
 		// Full alphabet
-		for i := 0; i < alphabetSize; i++ {
+		for i := range alphabetSize {
 			alphabet[i] = i
 		}
 
@@ -268,7 +268,7 @@ func ReadVarInt(bs kanzi.InputBitStream) uint32 {
 	res := uint32(0)
 	shift := uint(0)
 
-	for i := 0; i < 4; i++ {
+	for range 4 {
 		value := uint32(bs.ReadBits(8))
 		res |= (value & 0x7F) << shift
 

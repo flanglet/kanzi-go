@@ -155,14 +155,14 @@ func testEntropySpeed(b *testing.B, name string) error {
 	r := rand.New(rand.NewSource(1234567))
 	repeats := []int{3, 1, 4, 1, 5, 9, 2, 6, 5, 3, 5, 8, 9, 7, 9, 3}
 
-	for jj := 0; jj < entropyBenchmarkRounds; jj++ {
+	for jj := range entropyBenchmarkRounds {
 		iter := b.N
 		size := entropyBenchmarkSize
 		values1 := make([]byte, size)
 		values2 := make([]byte, size)
 		bs := internal.NewBufferStream(make([]byte, 0, size))
 
-		for ii := 0; ii < iter; ii++ {
+		for range iter {
 			idx := jj
 
 			for i := 0; i < size; i++ {

@@ -30,33 +30,33 @@ const (
 	// CR Carriage Return symbol
 	CR = byte(0x0D)
 
-	_TC_THRESHOLD1          = 128
-	_TC_THRESHOLD2          = _TC_THRESHOLD1 * _TC_THRESHOLD1
-	_TC_THRESHOLD3          = 64
-	_TC_THRESHOLD4          = _TC_THRESHOLD3 * 128
-	_TC_V7_INDEX_THRESHOLD2 = 63
-	_TC_V7_INDEX_THRESHOLD3 = 8255
-	_TC_V8_INDEX_THRESHOLD3 = 14399
-	_TC_MAX_DICT_SIZE       = 1 << 19 // must be less than 1<<24
-	_TC_MAX_WORD_LENGTH     = 31      // must be less than 128
-	_TC_LOG_HASHES_SIZE     = 13      // 32 KB
-	_TC_MIN_BLOCK_SIZE      = 1024
-	_TC_MAX_BLOCK_SIZE      = 1 << 30    // 1 GB
-	_TC_ESCAPE_TOKEN1       = byte(0x0F) // dictionary word preceded by space symbol
-	_TC_ESCAPE_TOKEN2       = byte(0x0E) // toggle upper/lower case of first word char
-	_TC_ESCAPE_2B_TOKEN1    = byte(0x1F)
-	_TC_ESCAPE_2B_TOKEN2    = byte(0x1E)
-	_TC_ESCAPE_3B_TOKEN1    = byte(0x1D)
-	_TC_ESCAPE_3B_TOKEN2    = byte(0x1C)
-	_TC_MASK_FLIP_CASE      = 0x80
+	_TC_THRESHOLD1           = 128
+	_TC_THRESHOLD2           = _TC_THRESHOLD1 * _TC_THRESHOLD1
+	_TC_THRESHOLD3           = 64
+	_TC_THRESHOLD4           = _TC_THRESHOLD3 * 128
+	_TC_V7_INDEX_THRESHOLD2  = 63
+	_TC_V7_INDEX_THRESHOLD3  = 8255
+	_TC_V8_INDEX_THRESHOLD3  = 14399
+	_TC_MAX_DICT_SIZE        = 1 << 19 // must be less than 1<<24
+	_TC_MAX_WORD_LENGTH      = 31      // must be less than 128
+	_TC_LOG_HASHES_SIZE      = 13      // 32 KB
+	_TC_MIN_BLOCK_SIZE       = 1024
+	_TC_MAX_BLOCK_SIZE       = 1 << 30    // 1 GB
+	_TC_ESCAPE_TOKEN1        = byte(0x0F) // dictionary word preceded by space symbol
+	_TC_ESCAPE_TOKEN2        = byte(0x0E) // toggle upper/lower case of first word char
+	_TC_ESCAPE_2B_TOKEN1     = byte(0x1F)
+	_TC_ESCAPE_2B_TOKEN2     = byte(0x1E)
+	_TC_ESCAPE_3B_TOKEN1     = byte(0x1D)
+	_TC_ESCAPE_3B_TOKEN2     = byte(0x1C)
+	_TC_MASK_FLIP_CASE       = 0x80
 	_TC_MASK_NOT_TEXT        = 0x80
 	_TC_MASK_CRLF            = 0x40
 	_TC_MASK_ELIDE_LIT_SPACE = 0x20
 	_TC_MASK_TEXT_CODEC      = 0x10
 	_TC_MASK_DT              = 0x0F
-	_TC_MASK_LENGTH         = 0x0007FFFF         // 19 bits
-	_TC_HASH1               = int32(2146121005)  // 0x7FEB352D
-	_TC_HASH2               = int32(-2073254261) // 0x846CA68B
+	_TC_MASK_LENGTH          = 0x0007FFFF         // 19 bits
+	_TC_HASH1                = int32(2146121005)  // 0x7FEB352D
+	_TC_HASH2                = int32(-2073254261) // 0x846CA68B
 )
 
 type dictEntry struct {
@@ -227,7 +227,7 @@ func computeTextStats(block []byte, freqs0 []int, freqs1 **[256][256]int, strict
 	nbTextChars := int(freqs0[CR]) + int(freqs0[LF])
 	nbASCII := 0
 
-	for i := 0; i < 128; i++ {
+	for i := range 128 {
 		if isText(byte(i)) == true {
 			nbTextChars += int(freqs0[i])
 		}
@@ -330,7 +330,7 @@ func detectTextType(freqs0 []int, freqs [][256]int, count int) byte {
 	sum2 := 0
 
 	// Check rules for first 2 bytes
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		// Exclude < 0xE0A0 || > 0xE0BF
 		if i < 0xA0 || i > 0xBF {
 			sum += freqs[0xE0][i]
@@ -732,9 +732,7 @@ func (this *textCodec1) reset(count int) {
 	if len(this.dictMap) < 1<<this.logHashSize {
 		this.dictMap = make([]*dictEntry, 1<<this.logHashSize)
 	} else {
-		for i := range this.dictMap {
-			this.dictMap[i] = nil
-		}
+		clear(this.dictMap)
 	}
 
 	if len(this.dictList) < this.dictSize {
@@ -1397,9 +1395,7 @@ func (this *textCodec2) reset(count int) {
 	if len(this.dictMap) < 1<<this.logHashSize {
 		this.dictMap = make([]*dictEntry, 1<<this.logHashSize)
 	} else {
-		for i := range this.dictMap {
-			this.dictMap[i] = nil
-		}
+		clear(this.dictMap)
 	}
 
 	if len(this.dictList) < this.dictSize {

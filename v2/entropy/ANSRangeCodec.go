@@ -180,7 +180,7 @@ func (this *ANSRangeEncoder) updateFrequencies(frequencies []int, lr uint) (int,
 	var alphabet [256]int
 	var err error
 
-	for k := 0; k < endk; k++ {
+	for k := range endk {
 		f := frequencies[257*k : 257*(k+1)]
 		symb := this.symbols[k<<8 : (k+1)<<8]
 		var alphabetSize int
@@ -643,7 +643,7 @@ func (this *ANSRangeDecoder) decodeHeader(alphabet []int, usePackedOrder1 bool) 
 
 	var f [256]int
 
-	for k := 0; k < dim; k++ {
+	for k := range dim {
 		alphabetSize, err := DecodeAlphabet(this.bitstream, alphabet)
 
 		if err != nil {

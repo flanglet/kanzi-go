@@ -113,7 +113,7 @@ func NewFPAQDecoderWithCtx(bs kanzi.InputBitStream, ctx *map[string]any) (*FPAQD
 	this.index = 0
 	this.ctx = 1
 
-	for i := 0; i < 4; i++ {
+	for i := range 4 {
 		this.probs[i] = make([]int, 256)
 
 		for j := range this.probs[0] {
@@ -440,7 +440,7 @@ func (this *FPAQEncoder) Write(block []byte) (int, error) {
 			b1 := block[q : 2*q : 2*q]
 			b2 := block[2*q : 3*q : 3*q]
 			b3 := block[3*q : 4*q : 4*q]
-			for i := 0; i < q; i++ {
+			for i := range q {
 				v0, v1, v2, v3 := b0[i], b1[i], b2[i], b3[i]
 				bits0, bits1 := uint(v0)+256, uint(v1)+256
 				bits2, bits3 := uint(v2)+256, uint(v3)+256
@@ -664,7 +664,7 @@ func (this *FPAQDecoder) readV8(block []byte) (int, error) {
 		}
 		var sizes [4]int
 		remaining := total
-		for k := 0; k < 3; k++ {
+		for k := range 3 {
 			size := int(ReadVarInt(this.bitstream))
 			if size < 7 || size > remaining-7*(3-k) {
 				return 0, errors.New("FPAQ codec: invalid lane size")
@@ -697,7 +697,7 @@ func (this *FPAQDecoder) readV8(block []byte) (int, error) {
 			b1 := block[q : 2*q : 2*q]
 			b2 := block[2*q : 3*q : 3*q]
 			b3 := block[3*q : 4*q : 4*q]
-			for i := 0; i < q; i++ {
+			for i := range q {
 				var c0, c1, c2, c3 byte = 1, 1, 1, 1
 
 				c0, width0, code0 = fpaqDecodeBit(p0, c0, 5, width0, code0)
@@ -848,13 +848,13 @@ func (this *FPAQDecoder) readV8(block []byte) (int, error) {
 
 		for i := 4 * q; i < n; i++ {
 			var c3 byte = 1
-			for j := 0; j < 4; j++ {
+			for range 4 {
 				c3, width3, code3 = fpaqDecodeBit(p3, c3, 5, width3, code3)
 				if width3 < 1<<24 {
 					width3, code3, idx3 = fpaqDecodeRenorm(width3, code3, buf3, idx3)
 				}
 			}
-			for j := 0; j < 4; j++ {
+			for range 4 {
 				c3, width3, code3 = fpaqDecodeBit(p3, c3, 6, width3, code3)
 				if width3 < 1<<24 {
 					width3, code3, idx3 = fpaqDecodeRenorm(width3, code3, buf3, idx3)

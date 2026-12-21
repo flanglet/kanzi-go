@@ -152,7 +152,7 @@ func (this *SBRT) Forward(src, dst []byte) (uint, uint, error) {
 	p := [256]int{}
 	q := [256]int{}
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		c := uint8(src[i])
 		r := s2r[c]
 		dst[i] = byte(r)
@@ -205,7 +205,7 @@ func (this *SBRT) Inverse(src, dst []byte) (uint, uint, error) {
 	p := [256]int{}
 	q := [256]int{}
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		r := src[i]
 		c := r2s[r]
 		dst[i] = byte(c)

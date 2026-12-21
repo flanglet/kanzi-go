@@ -177,7 +177,7 @@ func encodeDigram8(src, dst []byte, dstIdx, count int, map16 *[65536]int16) int 
 	d := [8]int{d0, d1, d2, d3, d4, d5, d6, d7}
 
 	// Drain the leftover tail of each chunk
-	for k := 0; k < 8; k++ {
+	for k := range 8 {
 		sk, dk, ek := s[k], d[k], end[k]
 		for sk < ek {
 			a := map16[binary.LittleEndian.Uint16(src[sk:])]
@@ -470,7 +470,7 @@ func (this *AliasCodec) Forward(src, dst []byte) (uint, uint, error) {
 		// Build branchless symbol -> alias lookup (upper byte holds src advance: 1 or 2)
 		var map16 [65536]int16
 		var row0 [256]int16
-		for j := 0; j < 256; j++ {
+		for j := range 256 {
 			row0[j] = int16(0x100 | j)
 		}
 		for j := 0; j < nPres; j++ {
@@ -607,7 +607,7 @@ func (this *AliasCodec) Inverse(src, dst []byte) (uint, uint, error) {
 				// 4 symbols or less
 				var decodeMap [256]uint32
 
-				for i := 0; i < 256; i++ {
+				for i := range 256 {
 					var val uint32
 					val = uint32(idx2symb[(i>>0)&0x03])
 					val <<= 8
@@ -644,7 +644,7 @@ func (this *AliasCodec) Inverse(src, dst []byte) (uint, uint, error) {
 				// 16 symbols or less
 				var decodeMap [256]uint16
 
-				for i := 0; i < 256; i++ {
+				for i := range 256 {
 					val := uint16(idx2symb[i&0x0F])
 					val <<= 8
 					val |= uint16(idx2symb[i>>4])

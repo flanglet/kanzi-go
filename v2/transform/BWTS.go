@@ -157,7 +157,7 @@ func (this *BWTS) Forward(src, dst []byte) (uint, uint, error) {
 
 	min = count32
 
-	for i := 0; i < count; i++ {
+	for i := range count {
 		if isa[i] >= min {
 			dst[isa[i]] = src[i-1]
 			continue
@@ -251,7 +251,7 @@ func (this *BWTS) Inverse(src, dst []byte) (uint, uint, error) {
 	buckets := [256]int32{}
 
 	// Initialize histogram
-	for i := 0; i < count; i++ {
+	for i := range count {
 		buckets[src[i]]++
 	}
 
@@ -268,7 +268,7 @@ func (this *BWTS) Inverse(src, dst []byte) (uint, uint, error) {
 		// to avoid a second random read (src[p]) per byte.
 		const visitedBit = uint32(0x80000000)
 
-		for i := 0; i < count; i++ {
+		for i := range count {
 			b := uint32(src[i])
 			lf[i] = int32((uint32(buckets[b]) << 8) | b)
 			buckets[b]++
@@ -305,7 +305,7 @@ func (this *BWTS) Inverse(src, dst []byte) (uint, uint, error) {
 		vis := this.visited[:nWords]
 		clear(vis)
 
-		for i := 0; i < count; i++ {
+		for i := range count {
 			b := uint32(src[i])
 			lf[i] = int32((uint32(buckets[b]) << 8) | b)
 			buckets[b]++
@@ -332,7 +332,7 @@ func (this *BWTS) Inverse(src, dst []byte) (uint, uint, error) {
 		}
 	} else {
 		// > 16 MiB: fall back to unpacked LF indices with -1 as visited marker.
-		for i := 0; i < count; i++ {
+		for i := range count {
 			lf[i] = buckets[src[i]]
 			buckets[src[i]]++
 		}

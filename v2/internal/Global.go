@@ -201,7 +201,7 @@ func ComputeFirstOrderEntropy1024(blockLen int, histo []int) int {
 	sum := uint64(0)
 	logLength1024, _ := Log2ScaledBy1024(uint32(blockLen))
 
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		if histo[i] == 0 {
 			continue
 		}
@@ -234,7 +234,7 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 		}
 
 		if length < 512 {
-			for i := 0; i < length; i++ {
+			for i := range length {
 				freqs[block[i]]++
 			}
 
@@ -283,7 +283,7 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 				p += 16
 			}
 
-			for i := 0; i < 256; i++ {
+			for i := range 256 {
 				row := &f[i]
 				freqs[i] += int(row[0]) + int(row[1]) + int(row[2]) + int(row[3]) +
 					int(row[4]) + int(row[5]) + int(row[6]) + int(row[7]) +
@@ -307,7 +307,7 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 				if length < 32 {
 					prv := uint(0)
 
-					for i := 0; i < length; i++ {
+					for i := range length {
 						freqs[prv+uint(block[i])]++
 						freqs[prv+256]++
 						prv = 257 * uint(block[i])
@@ -378,11 +378,11 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 					prv3 = 257 * uint(block[n3])
 				}
 
-				for k := 0; k < 256; k++ {
+				for k := range 256 {
 					row := freqs[k*257 : k*257+256]
 					sum := 0
 
-					for i := 0; i < 256; i++ {
+					for i := range 256 {
 						sum += row[i]
 					}
 
@@ -393,7 +393,7 @@ func ComputeHistogram(block []byte, freqs []int, isOrder0, withTotal bool) {
 			if length < 32 {
 				prv := uint(0)
 
-				for i := 0; i < length; i++ {
+				for i := range length {
 					freqs[prv+uint(block[i])]++
 					prv = 256 * uint(block[i])
 				}
@@ -438,7 +438,7 @@ func DetectSimpleType(count int, freqs0 []int) DataType {
 
 	sum := 0
 
-	for i := 0; i < 12; i++ {
+	for i := range 12 {
 		sum += freqs0[_DNA_SYMBOLS[i]]
 	}
 
@@ -448,7 +448,7 @@ func DetectSimpleType(count int, freqs0 []int) DataType {
 
 	sum = 0
 
-	for i := 0; i < 20; i++ {
+	for i := range 20 {
 		sum += freqs0[_NUMERIC_SYMBOLS[i]]
 	}
 
@@ -458,7 +458,7 @@ func DetectSimpleType(count int, freqs0 []int) DataType {
 
 	sum = 0
 
-	for i := 0; i < 64; i++ {
+	for i := range 64 {
 		sum += freqs0[_BASE64_SYMBOLS[i]]
 	}
 

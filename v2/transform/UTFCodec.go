@@ -164,7 +164,7 @@ func (this *UTFCodec) Forward(src, dst []byte) (uint, uint, error) {
 		b0 := src[i]
 		if b0 < 0x80 {
 			if i+8 <= srcEnd && binary.LittleEndian.Uint64(src[i:])&0x8080808080808080 == 0 {
-				for k := 0; k < 8; k++ {
+				for k := range 8 {
 					c := src[i+k]
 					asciiFreq[c]++
 					tokens[ntok] = uint32(c)
@@ -259,7 +259,7 @@ func (this *UTFCodec) Forward(src, dst []byte) (uint, uint, error) {
 	dst[dstIdx] = byte(n)
 	dstIdx++
 	estimate := dstIdx + 3*n + start + 1
-	for rank := 0; rank < n; rank++ {
+	for rank := range n {
 		item := items[n-1-rank]
 		freq := int(item >> 24)
 		sym := uint32(item & 0xFFFFFF)
@@ -337,7 +337,7 @@ func (this *UTFCodec) Inverse(src, dst []byte) (uint, uint, error) {
 	m := [32768]utfSymbol{}
 	srcIdx := 4
 	maxLen := 1
-	for j := 0; j < n; j++ {
+	for j := range n {
 		sym := (uint32(src[srcIdx]) << 16) | (uint32(src[srcIdx+1]) << 8) | uint32(src[srcIdx+2])
 		var size int
 		if isBsVersion3 {
@@ -414,7 +414,7 @@ func (this *UTFCodec) Inverse(src, dst []byte) (uint, uint, error) {
 			for p := 0; p < safePairs; p++ {
 				w4 := binary.LittleEndian.Uint32(src[srcIdx:])
 				if p+1 < safePairs && w4&0x80808080 == 0 {
-					for k := 0; k < 4; k++ {
+					for k := range 4 {
 						sym := m[src[srcIdx+k]]
 						copy(dst[dstIdx:dstIdx+4], sym.value[:])
 						dstIdx += int(sym.length)
@@ -423,7 +423,7 @@ func (this *UTFCodec) Inverse(src, dst []byte) (uint, uint, error) {
 					p++
 					continue
 				}
-				for k := 0; k < 2; k++ {
+				for range 2 {
 					alias := int(src[srcIdx])
 					srcIdx++
 					if alias >= 128 {
@@ -612,7 +612,7 @@ func validateUTF(block []byte) bool {
 	sum2 := 0
 
 	// Check rules for first 2 bytes
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		// Exclude < 0xE0A0 || > 0xE0BF
 		if i < 0xA0 || i > 0xBF {
 			sum += freqs1[0xE0][i]

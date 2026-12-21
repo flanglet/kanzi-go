@@ -364,7 +364,7 @@ func (this *CMEntropyDecoder) readV8(block []byte) (int, error) {
 			c1ZeroRun := runMask | c1Zero
 			ctx := byte(1)
 
-			for b := 0; b < 8; b++ {
+			for range 8 {
 				pc1 := &m.counter1[ctx]
 				a := int(pc1[256])
 				bVal := int(pc1[c1])
@@ -472,7 +472,7 @@ func (this *CMEntropyDecoder) readV7(block []byte) (int, error) {
 
 		for i := range out {
 			ctx := byte(1)
-			for b := 0; b < 8; b++ {
+			for range 8 {
 				pc1 := &m.counter1[ctx]
 				a := int(pc1[256])
 				bVal := int(pc1[c1])

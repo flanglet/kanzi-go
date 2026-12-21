@@ -212,9 +212,8 @@ func benchmarkTransformRoundTrip(b *testing.B, name string, size int) {
 
 	b.ReportAllocs()
 	b.SetBytes(int64(len(input)))
-	b.ResetTimer()
 
-	for i := 0; i < b.N; i++ {
+	for b.Loop() {
 		_, dstIdx, err = fwd.Forward(input, output)
 
 		if err != nil {
@@ -281,7 +280,7 @@ func makeBenchmarkInput(name string, size int, seed int64) []byte {
 		pair := []byte{0xC3, 0xA9} // "é"
 		n := len(input) / 2
 
-		for i := 0; i < n; i++ {
+		for i := range n {
 			copy(input[2*i:], pair)
 		}
 

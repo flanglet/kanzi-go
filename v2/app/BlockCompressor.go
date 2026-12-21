@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -87,20 +88,14 @@ func NewBlockCompressor(argsMap map[string]any) (*BlockCompressor, error) {
 		}
 
 		delete(argsMap, "level")
-		tranformAndCodec := getTransformAndCodec(level)
-		tokens := strings.Split(tranformAndCodec, "&")
-		this.transform = tokens[0]
-		this.entropyCodec = tokens[1]
+		this.transform, this.entropyCodec = getTransformAndCodec(level)
 	} else {
 		codec, prstC := argsMap["entropy"]
 		transf, prstF := argsMap["transform"]
 
 		if prstC == false && prstF == false {
 			// Default to level 3
-			tranformAndCodec := getTransformAndCodec(3)
-			tokens := strings.Split(tranformAndCodec, "&")
-			this.transform = tokens[0]
-			this.entropyCodec = tokens[1]
+			this.transform, this.entropyCodec = getTransformAndCodec(3)
 		} else {
 			if prstC == true {
 				this.entropyCodec = codec.(string)
@@ -307,9 +302,7 @@ func (this *BlockCompressor) CPUProf() string {
 	return this.cpuProf
 }
 
-func fileCompressWorker(tasks <-chan fileCompressTask, cancel <-chan struct{}, results chan<- fileCompressResult, wg *sync.WaitGroup) {
-	defer wg.Done()
-
+func fileCompressWorker(tasks <-chan fileCompressTask, cancel <-chan struct{}, results chan<- fileCompressResult) {
 	// Pull tasks from channel and run them
 	for {
 		// Give cancellation precedence over queued tasks.
@@ -361,7 +354,7 @@ func (this *BlockCompressor) Compress() (int, uint64) {
 		files, err = internal.CreateFileList(target, files, isRecursive, this.noLinks, this.noDotFiles)
 
 		if err != nil {
-			if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+			if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 				fmt.Printf("%s\n", ioerr.Error())
 				return ioerr.ErrorCode(), 0
 			}
@@ -577,11 +570,7 @@ func (this *BlockCompressor) Compress() (int, uint64) {
 				oName = formattedOutName + strings.TrimPrefix(filepath.Clean(iName), formattedInName) + ".knz"
 			}
 
-			taskCtx := make(map[string]any)
-
-			for k, v := range ctx {
-				taskCtx[k] = v
-			}
+			taskCtx := maps.Clone(ctx)
 
 			if this.autoBlockSize == true && this.jobs > 0 {
 				bl := f.Size / int64(this.jobs)
@@ -605,9 +594,8 @@ func (this *BlockCompressor) Compress() (int, uint64) {
 		close(tasks)
 
 		// Create one worker per job. A worker calls several tasks sequentially.
-		for j := uint(0); j < this.jobs; j++ {
-			wg.Add(1)
-			go fileCompressWorker(tasks, cancel, results, &wg)
+		for range this.jobs {
+			wg.Go(func() { fileCompressWorker(tasks, cancel, results) })
 		}
 
 		res = 0
@@ -675,40 +663,40 @@ func notifyBCListeners(listeners []kanzi.Listener, evt *kanzi.Event) {
 	}
 }
 
-func getTransformAndCodec(level int) string {
+func getTransformAndCodec(level int) (string, string) {
 	switch level {
 	case 0:
-		return "NONE&NONE"
+		return "NONE", "NONE"
 
 	case 1:
-		return "LZF&NONE"
+		return "LZF", "NONE"
 
 	case 2:
-		return "DNA+LZ&HUFFMAN"
+		return "DNA+LZ", "HUFFMAN"
 
 	case 3:
-		return "TEXT+UTF+PACK+MM+LZX&HUFFMAN"
+		return "TEXT+UTF+PACK+MM+LZX", "HUFFMAN"
 
 	case 4:
-		return "TEXT+UTF+EXE+PACK+MM+ROLZ&NONE"
+		return "TEXT+UTF+EXE+PACK+MM+ROLZ", "NONE"
 
 	case 5:
-		return "LZP+TEXT+UTF+BWT+FRZRLT&ANS0"
+		return "LZP+TEXT+UTF+BWT+FRZRLT", "ANS0"
 
 	case 6:
-		return "LZP+TEXT+UTF+BWT+SRT+ZRLT&FPAQ"
+		return "LZP+TEXT+UTF+BWT+SRT+ZRLT", "FPAQ"
 
 	case 7:
-		return "LZP+TEXT+UTF+BWT+LZP&CM"
+		return "LZP+TEXT+UTF+BWT+LZP", "CM"
 
 	case 8:
-		return "EXE+RLT+TEXT+UTF+DNA&TPAQ"
+		return "EXE+RLT+TEXT+UTF+DNA", "TPAQ"
 
 	case 9:
-		return "EXE+RLT+TEXT+UTF+DNA&TPAQX"
+		return "EXE+RLT+TEXT+UTF+DNA", "TPAQX"
 
 	default:
-		return "Unknown&Unknown"
+		return "Unknown", "Unknown"
 	}
 }
 
@@ -801,7 +789,7 @@ func (this *fileCompressTask) call() (int, uint64, uint64, error) {
 	cos, err := kio.NewWriterWithCtx(output, this.ctx)
 
 	if err != nil {
-		if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+		if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 			fmt.Printf("%s\n", ioerr.Error())
 			return ioerr.ErrorCode(), 0, 0, err
 		}
@@ -867,7 +855,7 @@ func (this *fileCompressTask) call() (int, uint64, uint64, error) {
 			read += uint64(length)
 
 			if _, err = cos.Write(buffer[0:length]); err != nil {
-				if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+				if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 					fmt.Printf("%s\n", ioerr.Error())
 					return ioerr.ErrorCode(), read, cos.GetWritten(), err
 				}
@@ -885,7 +873,7 @@ func (this *fileCompressTask) call() (int, uint64, uint64, error) {
 	// Close streams to ensure all data are flushed
 	// Deferred close is fallback for error paths
 	if err := cos.Close(); err != nil {
-		if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+		if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 			fmt.Printf("%s\n", ioerr.Error())
 			return ioerr.ErrorCode(), read, cos.GetWritten(), err
 		}

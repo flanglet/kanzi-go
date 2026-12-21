@@ -756,20 +756,13 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 			continue
 		}
 
-		if ctx == -1 && strings.HasPrefix(arg, _ARG_FROM) {
+		if strFrom, ok := strings.CutPrefix(arg, _ARG_FROM); ctx == -1 && ok {
 			if mode != "d" {
 				log.Println(fmt.Sprintf(warningDecompressOpt, "start block"), verbose > 0)
 				continue
 			}
 
-			var strFrom string
 			var err error
-
-			if strings.HasPrefix(arg, _ARG_FROM) {
-				strFrom = strings.TrimPrefix(arg, _ARG_FROM)
-			} else {
-				strFrom = arg
-			}
 
 			if from != -1 {
 				log.Println(fmt.Sprintf(warningDupOpt, "start block", strFrom), verbose > 0)
@@ -789,20 +782,13 @@ func processCommandLine(args []string, argsMap map[string]any) int {
 			continue
 		}
 
-		if ctx == -1 && strings.HasPrefix(arg, _ARG_TO) {
+		if strTo, ok := strings.CutPrefix(arg, _ARG_TO); ctx == -1 && ok {
 			if mode != "d" {
 				log.Println(fmt.Sprintf(warningDecompressOpt, "end block"), verbose > 0)
 				continue
 			}
 
-			var strTo string
 			var err error
-
-			if strings.HasPrefix(arg, _ARG_TO) {
-				strTo = strings.TrimPrefix(arg, _ARG_TO)
-			} else {
-				strTo = arg
-			}
 
 			if to != -1 {
 				log.Println(fmt.Sprintf(warningDupOpt, "end block", strTo), verbose > 0)

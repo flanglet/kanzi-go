@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -201,9 +202,7 @@ func (this *BlockDecompressor) CPUProf() string {
 	return this.cpuProf
 }
 
-func fileDecompressWorker(tasks <-chan fileDecompressTask, cancel <-chan struct{}, results chan<- fileDecompressResult, wg *sync.WaitGroup) {
-	defer wg.Done()
-
+func fileDecompressWorker(tasks <-chan fileDecompressTask, cancel <-chan struct{}, results chan<- fileDecompressResult) {
 	// Pull tasks from channel and run them
 	for {
 		// Give cancellation precedence over queued tasks.
@@ -277,7 +276,7 @@ func (this *BlockDecompressor) Decompress() (int, uint64) {
 		files, err = internal.CreateFileList(target, files, isRecursive, this.noLinks, this.noDotFiles)
 
 		if err != nil {
-			if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+			if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 				fmt.Printf("%s\n", ioerr.Error())
 				return ioerr.ErrorCode(), 0
 			}
@@ -489,11 +488,7 @@ func (this *BlockDecompressor) Decompress() (int, uint64) {
 				oName = formattedOutName + strings.TrimPrefix(filepath.Clean(tmpName), formattedInName)
 			}
 
-			taskCtx := make(map[string]any)
-
-			for k, v := range ctx {
-				taskCtx[k] = v
-			}
+			taskCtx := maps.Clone(ctx)
 
 			taskCtx["fileSize"] = f.Size
 			taskCtx["inputName"] = iName
@@ -508,9 +503,8 @@ func (this *BlockDecompressor) Decompress() (int, uint64) {
 		close(tasks)
 
 		// Create one worker per job. A worker calls several tasks sequentially.
-		for j := uint(0); j < this.jobs; j++ {
-			wg.Add(1)
-			go fileDecompressWorker(tasks, cancel, results, &wg)
+		for range this.jobs {
+			wg.Go(func() { fileDecompressWorker(tasks, cancel, results) })
 		}
 
 		res = 0
@@ -646,7 +640,7 @@ func (this *fileDecompressTask) call() (int, uint64, error) {
 	cis, err := kio.NewReaderWithCtx(input, this.ctx)
 
 	if err != nil {
-		if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+		if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 			fmt.Printf("%s\n", ioerr.Message())
 			return ioerr.ErrorCode(), 0, err
 		}
@@ -668,7 +662,7 @@ func (this *fileDecompressTask) call() (int, uint64, error) {
 		var decodedBlock int
 
 		if decodedBlock, err = cis.Read(buffer); err != nil {
-			if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+			if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 				fmt.Printf("%s\n", ioerr.Message())
 				return ioerr.ErrorCode(), uint64(decoded), err
 			}
@@ -701,7 +695,7 @@ func (this *fileDecompressTask) call() (int, uint64, error) {
 	// Close streams to ensure all data are flushed
 	// Deferred close is fallback for error paths
 	if err := cis.Close(); err != nil {
-		if ioerr, isIOErr := err.(*kio.IOError); isIOErr == true {
+		if ioerr, ok := errors.AsType[*kio.IOError](err); ok {
 			return ioerr.ErrorCode(), uint64(decoded), err
 		}
 

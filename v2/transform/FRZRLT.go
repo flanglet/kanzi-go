@@ -255,7 +255,7 @@ func (this *FRZRLT) Inverse(src, dst []byte) (uint, uint, error) {
 						binary.LittleEndian.PutUint64(dst[dstIdx+8:], c8)
 					}
 				} else {
-					for i := 0; i < runLength; i++ {
+					for i := range runLength {
 						dst[dstIdx+i] = c0
 					}
 				}

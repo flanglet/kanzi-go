@@ -46,11 +46,7 @@ func (this *NullEntropyEncoder) Write(block []byte) (int, error) {
 	idx := 0
 
 	for count > 0 {
-		ckSize := count
-
-		if ckSize > 1<<23 {
-			ckSize = 1 << 23
-		}
+		ckSize := min(count, 1<<23)
 
 		res += int(this.bitstream.WriteArray(block[idx:], uint(8*ckSize)) >> 3)
 		idx += ckSize
@@ -94,11 +90,7 @@ func (this *NullEntropyDecoder) Read(block []byte) (int, error) {
 	idx := 0
 
 	for count > 0 {
-		ckSize := count
-
-		if ckSize > 1<<23 {
-			ckSize = 1 << 23
-		}
+		ckSize := min(count, 1<<23)
 
 		res += int(this.bitstream.ReadArray(block[idx:], uint(8*ckSize)) >> 3)
 		idx += ckSize

@@ -69,14 +69,14 @@ func newCMEntropyModel(ctx *map[string]any, forceV8 bool) (*cmEntropyModel, erro
 		last = 65535
 	}
 
-	for i := 0; i < 256; i++ {
+	for i := range 256 {
 		for j := 0; j <= 256; j++ {
 			m.counter1[i][j] = _CM_MODEL_PSCALE >> 1
 		}
 	}
 
 	for i := 0; i < sseCount; i++ {
-		for j := 0; j < 16; j++ {
+		for j := range 16 {
 			m.counter2[i][j] = int32(j<<12) + offset
 		}
 		m.counter2[i][16] = last
