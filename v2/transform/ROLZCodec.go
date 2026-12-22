@@ -38,7 +38,7 @@ const (
 	_ROLZ_MIN_MATCH7      = 7
 	_ROLZ_MAX_MATCH1      = _ROLZ_MIN_MATCH3 + 65535
 	_ROLZ_MAX_MATCH2      = _ROLZ_MIN_MATCH3 + 255
-	_ROLZ_LOG_POS_CHECKS1 = 4
+	_ROLZ_LOG_POS_CHECKS1 = 5
 	_ROLZ_LOG_POS_CHECKS2 = 5
 	_ROLZ_CHUNK_SIZE      = 16 * 1024 * 1024
 	_ROLZ_HASH_MASK       = ^uint32(_ROLZ_CHUNK_SIZE - 1)
@@ -314,8 +314,9 @@ func (this *rolzCodec1) Forward(src, dst []byte) (uint, uint, error) {
 	startChunk := 0
 	litBuf := make([]byte, this.MaxEncodedLen(sizeChunk))
 	lenBuf := make([]byte, sizeChunk/5)
-	mIdxBuf := make([]byte, sizeChunk/4)
-	tkBuf := make([]byte, sizeChunk/4)
+	// With minMatch >= 3, a chunk can hold up to sizeChunk/3 matches plus 1 trailing token.
+	mIdxBuf := make([]byte, sizeChunk/3)
+	tkBuf := make([]byte, sizeChunk/3+1)
 	var err error
 
 	clear(this.counters)
@@ -625,8 +626,9 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 	// Pad so readLengthROLZ() can safely read up to 4 bytes past the
 	// logical end once the first byte has been validated.
 	mLenBuf := make([]byte, sizeChunk/5+4)
-	mIdxBuf := make([]byte, sizeChunk/4)
-	tkBuf := make([]byte, sizeChunk/4)
+	// With minMatch >= 3, a chunk can hold up to sizeChunk/3 matches plus 1 trailing token.
+	mIdxBuf := make([]byte, sizeChunk/3)
+	tkBuf := make([]byte, sizeChunk/3+1)
 	var err error
 
 	clear(this.counters)
@@ -636,9 +638,6 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 	this.minMatch = _ROLZ_MIN_MATCH3
 	bsVersion := uint(6)
 
-	if len(this.matches) < int(this.logPosChecks) {
-		this.matches = make([]uint32, _ROLZ_HASH_SIZE<<this.logPosChecks)
-	}
 	if this.ctx != nil {
 		if val, containsKey := (*this.ctx)["bsVersion"]; containsKey {
 			var ok bool
@@ -672,6 +671,10 @@ func (this *rolzCodec1) Inverse(src, dst []byte) (uint, uint, error) {
 
 	if this.logPosChecks < 2 || this.logPosChecks > 8 {
 		return 0, 0, errors.New("ROLZ codec inverse transform failed: invalid 'logPosChecks' value in bitstream")
+	}
+
+	if len(this.matches) < _ROLZ_HASH_SIZE<<this.logPosChecks {
+		this.matches = make([]uint32, _ROLZ_HASH_SIZE<<this.logPosChecks)
 	}
 
 	this.posChecks = 1 << this.logPosChecks
