@@ -93,6 +93,117 @@ func fsdAddBytesSwar64(a, b uint64) uint64 {
 	return ((a & _FSD_SWAR_MASK_7F) + (b & _FSD_SWAR_MASK_7F)) ^ ((a ^ b) & _FSD_SWAR_MASK_80)
 }
 
+// Single-pass multi-lane bucketed delta decode for dist == 8 (avoids 7 redundant strided passes over dst).
+func fsdInverseBucketedDelta8(src, dst []byte, dataLength, srcIdx int) int {
+	const tileLength = 8 * (1 << 15)
+	const m1 uint64 = 0x00FF00FF00FF00FF
+	const m2 uint64 = 0x0000FFFF0000FFFF
+	const m3 uint64 = 0x00000000FFFFFFFF
+	var ins [8]int
+
+	for tileStart := 0; tileStart < dataLength; tileStart += tileLength {
+		tileEnd := tileStart + min(tileLength, dataLength-tileStart)
+		firstStart := tileStart
+		if tileStart == 0 {
+			firstStart += 8
+		}
+
+		for lane := range 8 {
+			ins[lane] = srcIdx
+			fp := firstStart + lane
+			if fp < tileEnd {
+				srcIdx += (tileEnd-1-fp)/8 + 1
+			}
+		}
+
+		pos := firstStart
+		oi := 0
+
+		if pos < tileEnd {
+			prev := binary.LittleEndian.Uint64(dst[pos-8:])
+
+			for ; pos+64 <= tileEnd; pos, oi = pos+64, oi+8 {
+				r0 := binary.LittleEndian.Uint64(src[ins[0]+oi:])
+				r1 := binary.LittleEndian.Uint64(src[ins[1]+oi:])
+				r2 := binary.LittleEndian.Uint64(src[ins[2]+oi:])
+				r3 := binary.LittleEndian.Uint64(src[ins[3]+oi:])
+				r4 := binary.LittleEndian.Uint64(src[ins[4]+oi:])
+				r5 := binary.LittleEndian.Uint64(src[ins[5]+oi:])
+				r6 := binary.LittleEndian.Uint64(src[ins[6]+oi:])
+				r7 := binary.LittleEndian.Uint64(src[ins[7]+oi:])
+				// 8x8 byte transpose in 64-bit rows.
+				t := ((r0 >> 8) ^ r1) & m1
+				r0 ^= t << 8
+				r1 ^= t
+				t = ((r2 >> 8) ^ r3) & m1
+				r2 ^= t << 8
+				r3 ^= t
+				t = ((r4 >> 8) ^ r5) & m1
+				r4 ^= t << 8
+				r5 ^= t
+				t = ((r6 >> 8) ^ r7) & m1
+				r6 ^= t << 8
+				r7 ^= t
+				t = ((r0 >> 16) ^ r2) & m2
+				r0 ^= t << 16
+				r2 ^= t
+				t = ((r1 >> 16) ^ r3) & m2
+				r1 ^= t << 16
+				r3 ^= t
+				t = ((r4 >> 16) ^ r6) & m2
+				r4 ^= t << 16
+				r6 ^= t
+				t = ((r5 >> 16) ^ r7) & m2
+				r5 ^= t << 16
+				r7 ^= t
+				t = ((r0 >> 32) ^ r4) & m3
+				r0 ^= t << 32
+				r4 ^= t
+				t = ((r1 >> 32) ^ r5) & m3
+				r1 ^= t << 32
+				r5 ^= t
+				t = ((r2 >> 32) ^ r6) & m3
+				r2 ^= t << 32
+				r6 ^= t
+				t = ((r3 >> 32) ^ r7) & m3
+				r3 ^= t << 32
+				r7 ^= t
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r0))
+				binary.LittleEndian.PutUint64(dst[pos+0:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r1))
+				binary.LittleEndian.PutUint64(dst[pos+8:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r2))
+				binary.LittleEndian.PutUint64(dst[pos+16:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r3))
+				binary.LittleEndian.PutUint64(dst[pos+24:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r4))
+				binary.LittleEndian.PutUint64(dst[pos+32:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r5))
+				binary.LittleEndian.PutUint64(dst[pos+40:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r6))
+				binary.LittleEndian.PutUint64(dst[pos+48:], prev)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(r7))
+				binary.LittleEndian.PutUint64(dst[pos+56:], prev)
+			}
+
+			for ; pos+8 <= tileEnd; pos, oi = pos+8, oi+1 {
+				v := uint64(src[ins[0]+oi]) | (uint64(src[ins[1]+oi]) << 8) |
+					(uint64(src[ins[2]+oi]) << 16) | (uint64(src[ins[3]+oi]) << 24) |
+					(uint64(src[ins[4]+oi]) << 32) | (uint64(src[ins[5]+oi]) << 40) |
+					(uint64(src[ins[6]+oi]) << 48) | (uint64(src[ins[7]+oi]) << 56)
+				prev = fsdAddBytesSwar64(prev, fsdUnzigzagSwar64(v))
+				binary.LittleEndian.PutUint64(dst[pos:], prev)
+			}
+		}
+
+		for lane := 0; pos < tileEnd; pos, lane = pos+1, lane+1 {
+			dst[pos] = byte(int(dst[pos-8]) + _FSD_ZIGZAG2[src[ins[lane]+oi]])
+		}
+	}
+
+	return srcIdx
+}
+
 func fsdSampleHistograms(src []byte, count10, count5 int, histo *[7][256]int) {
 	for s := range 3 {
 		in := src[s*(2*count5):]
@@ -326,15 +437,19 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 		return 0, 0, fmt.Errorf("Block too small, skip")
 	}
 
+	dt := internal.DT_UNDEFINED
+
 	if this.ctx != nil {
 		if val, containsKey := (*this.ctx)["dataType"]; containsKey {
-			dt, ok := val.(internal.DataType)
+			var ok bool
+			dt, ok = val.(internal.DataType)
 
 			if ok == false {
 				return 0, 0, errors.New("FSD forward transform failed: invalid data type")
 			}
 
-			if dt != internal.DT_UNDEFINED && dt != internal.DT_MULTIMEDIA && dt != internal.DT_BIN {
+			if dt != internal.DT_UNDEFINED && dt != internal.DT_MULTIMEDIA &&
+				dt != internal.DT_BIN && dt != internal.DT_NUMERIC {
 				return 0, 0, fmt.Errorf("FSD forward transform skip")
 			}
 		}
@@ -380,7 +495,7 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 
 	// If not better, quick exit
 	if ent[minIdx] >= ent[0] {
-		if this.ctx != nil {
+		if this.ctx != nil && dt == internal.DT_UNDEFINED {
 			(*this.ctx)["dataType"] = internal.DetectSimpleType(3*count10, histo[0][:])
 		}
 
@@ -427,33 +542,105 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 
 	clear(histo[1][:])
 	clear(histo[2][:])
-	out1 := dst[count5:]
-	out2 := dst[3*count5:]
-	oi := 0
-	for ; oi+4 <= count10; oi += 4 {
-		v1 := binary.LittleEndian.Uint32(out1[oi:])
-		v2 := binary.LittleEndian.Uint32(out2[oi:])
-		histo[1][byte(v1>>0)]++
-		histo[2][byte(v1>>8)]++
-		histo[1][byte(v1>>16)]++
-		histo[2][byte(v1>>24)]++
-		histo[1][byte(v2>>0)]++
-		histo[2][byte(v2>>8)]++
-		histo[1][byte(v2>>16)]++
-		histo[2][byte(v2>>24)]++
+	sampleCount := 0
+
+	if bucketed {
+		// Bucketed output groups each phase into contiguous 32 KiB lanes per tile, so two
+		// raw windows in dst can skip or overweight lanes when count10 < tileLength.
+		const bucketLength = 1 << 15
+		tileLength := dist * bucketLength
+		fullTiles := count / tileLength
+		var tiles [2]int
+		nTiles := 1
+
+		if fullTiles >= 2 {
+			// Sample two distant full tiles (at ~25% and ~75%) to capture variation across the block.
+			tiles[0] = fullTiles / 4
+			tiles[1] = (3 * fullTiles) / 4
+			nTiles = 2
+		}
+
+		// Cap total sampled bytes at count5 (20%), split evenly across chosen tiles and lanes.
+		perTileBudget := count5 / nTiles
+
+		for t := range nTiles {
+			tileStart := tiles[t] * tileLength
+			tileEnd := tileStart + min(tileLength, count-tileStart)
+			// Tile 0 skips the first dist bytes copied verbatim right after the 2-byte header.
+			firstStart := tileStart
+			if tileStart == 0 {
+				firstStart += dist
+			}
+			// Use the shortest lane length in this tile so every lane contributes the exact same count.
+			minLaneLen := (tileEnd - firstStart) / dist
+			win := min(minLaneLen, perTileBudget/dist)
+
+			if win <= 0 {
+				continue
+			}
+
+			// Output offset of tileStart in dst is 2 + firstStart (header + verbatim prefix on tile 0).
+			cur := 2 + firstStart
+
+			for lane := range dist {
+				laneBuf := dst[cur:]
+				oi := 0
+
+				for ; oi+4 <= win; oi += 4 {
+					v := binary.LittleEndian.Uint32(laneBuf[oi:])
+					histo[1][byte(v>>0)]++
+					histo[2][byte(v>>8)]++
+					histo[1][byte(v>>16)]++
+					histo[2][byte(v>>24)]++
+				}
+
+				for ; oi < win; oi++ {
+					histo[1][laneBuf[oi]]++
+				}
+
+				// Advance cur by this lane's exact length (may be 1 byte longer than minLaneLen in a partial tile).
+				fp := firstStart + lane
+				if fp < tileEnd {
+					cur += (tileEnd-1-fp)/dist + 1
+				}
+				sampleCount += win
+			}
+		}
+	} else {
+		// Interleaved output mixes all lanes uniformly, so two contiguous count10 windows are unbiased.
+		out1 := dst[count5:]
+		out2 := dst[3*count5:]
+		oi := 0
+
+		for ; oi+4 <= count10; oi += 4 {
+			v1 := binary.LittleEndian.Uint32(out1[oi:])
+			v2 := binary.LittleEndian.Uint32(out2[oi:])
+			histo[1][byte(v1>>0)]++
+			histo[2][byte(v1>>8)]++
+			histo[1][byte(v1>>16)]++
+			histo[2][byte(v1>>24)]++
+			histo[1][byte(v2>>0)]++
+			histo[2][byte(v2>>8)]++
+			histo[1][byte(v2>>16)]++
+			histo[2][byte(v2>>24)]++
+		}
+
+		for ; oi < count10; oi++ {
+			histo[1][out1[oi]]++
+			histo[2][out2[oi]]++
+		}
+
+		sampleCount = count5
 	}
-	for ; oi < count10; oi++ {
-		histo[1][out1[oi]]++
-		histo[2][out2[oi]]++
-	}
+
 	for b := range 256 {
 		histo[1][b] += histo[2][b]
 	}
 
 	var err error
 
-	if entropy := internal.ComputeFirstOrderEntropy1024(count5, histo[1][:]); entropy*100 >= ent[0]*99 {
-		if this.ctx != nil {
+	if entropy := internal.ComputeFirstOrderEntropy1024(sampleCount, histo[1][:]); entropy*100 >= ent[0]*99 {
+		if this.ctx != nil && dt == internal.DT_UNDEFINED {
 			(*this.ctx)["dataType"] = internal.DetectSimpleType(3*count10, histo[0][:])
 		}
 		err = errors.New("FSD forward transform skip: no improvement")
@@ -530,36 +717,40 @@ func (this *FSDCodec) Inverse(src, dst []byte) (uint, uint, error) {
 	} else if bucketed {
 		tileLength := dist * (1 << 15)
 		if coding == _FSD_DELTA_CODING {
-			for tileStart := 0; tileStart < dataLength; tileStart += tileLength {
-				tileEnd := tileStart + min(tileLength, dataLength-tileStart)
-				for lane := range dist {
-					pos := tileStart + lane
-					if tileStart == 0 {
-						pos += dist
-					}
-					if pos >= tileEnd {
-						continue
-					}
-					acc := dst[pos-dist]
-					for ; pos+3*dist < tileEnd; pos += 4 * dist {
-						d0 := _FSD_ZIGZAG2[src[srcIdx+0]]
-						d1 := _FSD_ZIGZAG2[src[srcIdx+1]]
-						d2 := _FSD_ZIGZAG2[src[srcIdx+2]]
-						d3 := _FSD_ZIGZAG2[src[srcIdx+3]]
-						acc = byte(int(acc) + d0)
-						dst[pos+0*dist] = acc
-						acc = byte(int(acc) + d1)
-						dst[pos+1*dist] = acc
-						acc = byte(int(acc) + d2)
-						dst[pos+2*dist] = acc
-						acc = byte(int(acc) + d3)
-						dst[pos+3*dist] = acc
-						srcIdx += 4
-					}
-					for ; pos < tileEnd; pos += dist {
-						acc = byte(int(acc) + _FSD_ZIGZAG2[src[srcIdx]])
-						srcIdx++
-						dst[pos] = acc
+			if dist == 8 {
+				srcIdx = fsdInverseBucketedDelta8(src, dst, dataLength, srcIdx)
+			} else {
+				for tileStart := 0; tileStart < dataLength; tileStart += tileLength {
+					tileEnd := tileStart + min(tileLength, dataLength-tileStart)
+					for lane := range dist {
+						pos := tileStart + lane
+						if tileStart == 0 {
+							pos += dist
+						}
+						if pos >= tileEnd {
+							continue
+						}
+						acc := dst[pos-dist]
+						for ; pos+3*dist < tileEnd; pos += 4 * dist {
+							d0 := _FSD_ZIGZAG2[src[srcIdx+0]]
+							d1 := _FSD_ZIGZAG2[src[srcIdx+1]]
+							d2 := _FSD_ZIGZAG2[src[srcIdx+2]]
+							d3 := _FSD_ZIGZAG2[src[srcIdx+3]]
+							acc = byte(int(acc) + d0)
+							dst[pos+0*dist] = acc
+							acc = byte(int(acc) + d1)
+							dst[pos+1*dist] = acc
+							acc = byte(int(acc) + d2)
+							dst[pos+2*dist] = acc
+							acc = byte(int(acc) + d3)
+							dst[pos+3*dist] = acc
+							srcIdx += 4
+						}
+						for ; pos < tileEnd; pos += dist {
+							acc = byte(int(acc) + _FSD_ZIGZAG2[src[srcIdx]])
+							srcIdx++
+							dst[pos] = acc
+						}
 					}
 				}
 			}
