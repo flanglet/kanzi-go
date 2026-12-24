@@ -184,6 +184,10 @@ type tpaqModel struct {
 	c8                   int32 // last 8 to 4 whole bytes, last is in low 8 bits
 	bpos                 uint  // number of bits in c0 (0-7)
 	pos                  int32
+	lineStart            int32
+	stride               int32
+	repeat               int32
+	recordEnd            uint32
 	binCount             int32
 	matchLen             int32
 	matchPos             int32
@@ -652,6 +656,24 @@ func (this *tpaqModel) advanceByte(value int) {
 	this.contextMatchLen = this.matchLen
 	this.buffer[this.pos&this.bufferMask] = uint8(value)
 	this.pos++
+
+	if value == '\n' && this.bsVersion >= 8 {
+		length := this.pos - this.lineStart
+		if length == this.stride {
+			this.repeat++
+		} else {
+			this.repeat = 0
+		}
+		this.stride = length
+		this.lineStart = this.pos
+
+		// Cache the exclusive end of the eligible record once per line.
+		this.recordEnd = 0
+		if this.repeat >= 2 && length >= 8 && length <= 1024 {
+			this.recordEnd = uint32(this.pos) + uint32(length)
+		}
+	}
+
 	this.c8 = (this.c8 << 8) | ((this.c4 >> 24) & 0xFF)
 	this.c4 = (this.c4 << 8) | int32(value&0xFF)
 	this.hash = (((this.hash * _TPAQ_HASH) << 4) + this.c4) & this.hashMask
@@ -793,6 +815,20 @@ func (this *tpaqModel) prepareBytePrediction() {
 			} else {
 				this.ctx6 = hashTPAQ(h1<<2, h2>>2)
 			}
+		}
+
+		// In fixed-width records, the byte above often predicts the next byte.
+		// Require three equal-length lines before using a column-specific
+		// context and mixer to avoid accidental matches in ordinary text.
+		if uint32(this.pos) < this.recordEnd {
+			col := this.pos - this.lineStart
+			above := int32(this.buffer[(this.pos-this.stride)&this.bufferMask])
+			this.ctx5 = createContext(5, int32(uint32(col)*0x9E3779B1)^(above<<16)^(this.c4&0xFFFF))
+			idx := ((col*257 + (this.c4 & 0xFF)) << 1) & this.mixersMask
+			if this.contextMatchLen != 0 {
+				idx++
+			}
+			this.mixer = &this.mixers[idx]
 		}
 	} else {
 		// Mostly binary

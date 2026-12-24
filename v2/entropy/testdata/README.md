@@ -3,7 +3,7 @@
 Generated with Kanzi Java commit `1bc1335f` using the checked-in
 `GenerateEntropyReference.java` for legacy v6/v7 fixtures. The v8 fixtures
 (`tpaq-v8.bin` and `tpaqx-v8.bin`) were regenerated from the synced v8 Java
-`TPAQEncoder` and verified byte-for-byte identical against C++ and Go.
+`TPAQEncoder` with column prediction after three equal-length lines.
 
 The six `.bin` files contain raw entropy payloads (not complete `.knz` files).
 They cover TPAQ and TPAQX with explicit `bsVersion` 6, 7 and 8,
@@ -30,7 +30,7 @@ SHA-256:
 - `reference-input.bin`: `42dbb76071396955aa1c615a75a17208548c89f882f80d9122168f0995fb1e23`
 - `tpaq-v6.bin`: `5f5461a5695475848c76a47d91d0900c56cd06f0d9614860d217258feb0779c2`
 - `tpaq-v7.bin`: `88848e7840e0a98acf6d333056db3020e89f160d0ac79bcdaac6ed9edaa40cce`
-- `tpaq-v8.bin`: `8008d40842bbed9333ec94dab36b11859ae003677cc94ed50349aeded3f3f38f`
+- `tpaq-v8.bin`: `dfa81109a2de35fd708b4a02acc14bceac07bc97b350b494a40ce6730d506a30`
 - `tpaqx-v6.bin`: `6f3e3d27890d3be9c376e3dbc8962af4c3256bbc6c1c66178a10bf3e045a2d3f`
 - `tpaqx-v7.bin`: `4e50cda3ddb0e73fef360db3fd3b644287fe7c769ea5fcc13708f08ea988a2c0`
-- `tpaqx-v8.bin`: `c6b03ffd121cb03fb176168d49e3ee15e22890fd5b7329164cf8a930853bf990`
+- `tpaqx-v8.bin`: `2526935a21f45a2cd514eba729f6897d4ee58d347265beca670742c7615abd65`
