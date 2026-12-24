@@ -207,6 +207,7 @@ func forwardTaggedDefaultLZF(hashes []int32, src, dst []byte) (uint, uint, error
 	anchor := 0
 	encoded := 5
 	repeat := 0
+	repStreak := 0
 	misses := 0
 
 	for pos < srcEnd-_LZF_MIN_MATCH {
@@ -385,6 +386,7 @@ func forwardTaggedDefaultLZF(hashes []int32, src, dst []byte) (uint, uint, error
 		if distance == repeat {
 			dst[encoded] = byte(0x30 | lenNibble)
 			encoded++
+			repStreak++
 		} else {
 			value := uint32(distance - _LZF_MIN_DISTANCE)
 			width := 1
@@ -399,6 +401,8 @@ func forwardTaggedDefaultLZF(hashes []int32, src, dst []byte) (uint, uint, error
 			encoded++
 			binary.LittleEndian.PutUint32(dst[encoded:], value>>2)
 			encoded += width
+			repeat = distance
+			repStreak = 0
 		}
 
 		if lenNibble == 15 {
@@ -407,25 +411,32 @@ func forwardTaggedDefaultLZF(hashes []int32, src, dst []byte) (uint, uint, error
 
 		anchor = pos + length
 
-		startWord := binary.LittleEndian.Uint64(src[pos+2:])
-		storeHashLZF(hashes, startWord, hashShift, tagShift, pos+2, true)
-		storeHashLZF(hashes, startWord>>8, hashShift, tagShift, pos+3, true)
-		storeHashLZF(hashes, startWord>>16, hashShift, tagShift, pos+4, true)
+		if repStreak <= 2 {
+			startWord := binary.LittleEndian.Uint64(src[pos+2:])
+			storeHashLZF(hashes, startWord, hashShift, tagShift, pos+2, true)
+			storeHashLZF(hashes, startWord>>8, hashShift, tagShift, pos+3, true)
+			storeHashLZF(hashes, startWord>>16, hashShift, tagShift, pos+4, true)
 
-		if length > 10 {
-			step := 6 + (length >> 5)
-			for p := pos + 6; p < anchor-4; p += step {
+			if length > 24 {
+				step := 6 + (length >> 4)
+				for p := pos + 6; p < anchor-4; p += step {
+					storeHashLZF(hashes, binary.LittleEndian.Uint64(src[p:]), hashShift, tagShift, p, true)
+				}
+			}
+
+			tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
+			storeHashLZF(hashes, tailWord, hashShift, tagShift, anchor-4, true)
+			storeHashLZF(hashes, tailWord>>8, hashShift, tagShift, anchor-3, true)
+			storeHashLZF(hashes, tailWord>>16, hashShift, tagShift, anchor-2, true)
+			storeHashLZF(hashes, binary.LittleEndian.Uint64(src[anchor-1:]), hashShift, tagShift, anchor-1, true)
+		} else if length > 24 {
+			step := 6 + (length >> 4)
+			for p := pos + 2; p < anchor; p += step {
 				storeHashLZF(hashes, binary.LittleEndian.Uint64(src[p:]), hashShift, tagShift, p, true)
 			}
 		}
 
-		tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
-		storeHashLZF(hashes, tailWord, hashShift, tagShift, anchor-4, true)
-		storeHashLZF(hashes, tailWord>>8, hashShift, tagShift, anchor-3, true)
-		storeHashLZF(hashes, tailWord>>16, hashShift, tagShift, anchor-2, true)
-		storeHashLZF(hashes, binary.LittleEndian.Uint64(src[anchor-1:]), hashShift, tagShift, anchor-1, true)
 		pos = anchor
-		repeat = distance
 		misses = 0
 	}
 
@@ -486,6 +497,7 @@ func forwardLoopLZF(hashes []int32, src, dst []byte, hashLog uint, useTag bool) 
 	anchor := 0
 	encoded := 5
 	repeat := 0
+	repStreak := 0
 	misses := 0
 
 	for pos < srcEnd-_LZF_MIN_MATCH {
@@ -698,6 +710,7 @@ func forwardLoopLZF(hashes []int32, src, dst []byte, hashLog uint, useTag bool) 
 			// The fixed prefix is a type marker, not encoded distance bits.
 			dst[encoded] = byte(0x30 | lenNibble)
 			encoded++
+			repStreak++
 		} else {
 			// Pack (distance - 8): low two bits in DD, remaining bits in
 			// 1/2/3 little-endian bytes. One byte covers distances 8..1031;
@@ -715,6 +728,8 @@ func forwardLoopLZF(hashes []int32, src, dst []byte, hashLog uint, useTag bool) 
 			encoded++
 			binary.LittleEndian.PutUint32(dst[encoded:], value>>2)
 			encoded += width
+			repeat = distance
+			repStreak = 0
 		}
 
 		if lenNibble == 15 {
@@ -723,25 +738,32 @@ func forwardLoopLZF(hashes []int32, src, dst []byte, hashLog uint, useTag bool) 
 
 		anchor = pos + length
 
-		startWord := binary.LittleEndian.Uint64(src[pos+2:])
-		storeHashLZF(hashes, startWord, hashShift, tagShift, pos+2, useTag)
-		storeHashLZF(hashes, startWord>>8, hashShift, tagShift, pos+3, useTag)
-		storeHashLZF(hashes, startWord>>16, hashShift, tagShift, pos+4, useTag)
+		if repStreak <= 2 {
+			startWord := binary.LittleEndian.Uint64(src[pos+2:])
+			storeHashLZF(hashes, startWord, hashShift, tagShift, pos+2, useTag)
+			storeHashLZF(hashes, startWord>>8, hashShift, tagShift, pos+3, useTag)
+			storeHashLZF(hashes, startWord>>16, hashShift, tagShift, pos+4, useTag)
 
-		if length > 10 {
-			step := 6 + (length >> 5)
-			for p := pos + 6; p < anchor-4; p += step {
+			if length > 24 {
+				step := 6 + (length >> 4)
+				for p := pos + 6; p < anchor-4; p += step {
+					storeHashLZF(hashes, binary.LittleEndian.Uint64(src[p:]), hashShift, tagShift, p, useTag)
+				}
+			}
+
+			tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
+			storeHashLZF(hashes, tailWord, hashShift, tagShift, anchor-4, useTag)
+			storeHashLZF(hashes, tailWord>>8, hashShift, tagShift, anchor-3, useTag)
+			storeHashLZF(hashes, tailWord>>16, hashShift, tagShift, anchor-2, useTag)
+			storeHashLZF(hashes, binary.LittleEndian.Uint64(src[anchor-1:]), hashShift, tagShift, anchor-1, useTag)
+		} else if length > 24 {
+			step := 6 + (length >> 4)
+			for p := pos + 2; p < anchor; p += step {
 				storeHashLZF(hashes, binary.LittleEndian.Uint64(src[p:]), hashShift, tagShift, p, useTag)
 			}
 		}
 
-		tailWord := binary.LittleEndian.Uint64(src[anchor-4:])
-		storeHashLZF(hashes, tailWord, hashShift, tagShift, anchor-4, useTag)
-		storeHashLZF(hashes, tailWord>>8, hashShift, tagShift, anchor-3, useTag)
-		storeHashLZF(hashes, tailWord>>16, hashShift, tagShift, anchor-2, useTag)
-		storeHashLZF(hashes, binary.LittleEndian.Uint64(src[anchor-1:]), hashShift, tagShift, anchor-1, useTag)
 		pos = anchor
-		repeat = distance
 		misses = 0
 	}
 
@@ -811,88 +833,205 @@ func (this *LZFCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		maxDistance = _LZF_MAX_DISTANCE
 	}
 
+	oend := int(size)
+	oLimit := oend - _LZF_TAIL
+	oSafe64 := 0
+	if oend >= 64 {
+		oSafe64 = oend - 64
+	}
+
 	ip := 5
 	op := 0
 	repeat := 0
+	token := int(src[ip])
+	ip++
 
-	for ip < count {
-		token := int(src[ip])
-		ip++
-
-		if token >= 0x30 {
-			// Match token: 0011MMMM repeats the previous distance, while
-			// FFDDMMMM carries one to three explicit distance bytes.
-			distance := repeat
-			width := token >> 6
-
-			if width != 0 {
-				if width > count-ip {
-					return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated distance")
-				}
-
-				mask := uint32(1)<<(8*width) - 1
-				value := binary.LittleEndian.Uint32(src[ip:]) & mask
-				distance = int((value<<2)|uint32((token>>4)&3)) + _LZF_MIN_DISTANCE
-				ip += width
-			}
-
-			length := token & 15
-			if distance < _LZF_MIN_DISTANCE || distance > maxDistance || distance > op {
-				return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid distance")
-			}
-
-			if length == 15 {
-				extra, ok := readLengthLZF(src, &ip, count)
-				if !ok {
-					return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated match length")
-				}
-
-				length += extra
-			}
-
-			length += minMatch
-			if length > int(size)-op-_LZF_TAIL {
-				return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid match length")
-			}
-
-			for i := 0; i < length; i++ {
-				dst[op+i] = dst[op-distance+i]
-			}
-
-			op += length
-			repeat = distance
-		} else {
+	for {
+		if token < 0x30 {
 			// Literal tokens 0..46 encode lengths 1..47; 0x2F extends
 			// from 48 bytes.
 			literals := token + 1
 
-			if token == 0x2F {
-				extra, ok := readLengthLZF(src, &ip, count)
-				if !ok {
-					return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated literal length")
-				}
-
-				literals = 48 + extra
-			}
-
-			if literals == count-ip {
-				if literals < _LZF_TAIL || literals != int(size)-op {
-					return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid final literals")
-				}
-
-				copy(dst[op:op+literals], src[ip:ip+literals])
+			if token < 16 && oend-op >= 16+_LZF_TAIL && count-ip >= 16+_LZF_TAIL {
+				binary.LittleEndian.PutUint64(dst[op:], binary.LittleEndian.Uint64(src[ip:]))
+				binary.LittleEndian.PutUint64(dst[op+8:], binary.LittleEndian.Uint64(src[ip+8:]))
 				op += literals
-				return uint(count), uint(op), nil
-			}
+				ip += literals
+				// A literal run is normally followed immediately by a match token; skip loop re-dispatch.
+				token = int(src[ip])
+				ip++
 
-			if literals > int(size)-op-_LZF_TAIL || literals > count-ip-_LZF_TAIL {
-				return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid literal length")
-			}
+				if token < 0x30 {
+					continue
+				}
+			} else {
+				if token == 0x2F {
+					extra, ok := readLengthLZF(src, &ip, count)
+					if !ok {
+						return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated literal length")
+					}
 
-			copy(dst[op:op+literals], src[ip:ip+literals])
-			ip += literals
-			op += literals
+					literals = 48 + extra
+				}
+
+				if literals == count-ip {
+					if literals < _LZF_TAIL || literals != oend-op {
+						return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid final literals")
+					}
+
+					copy(dst[op:op+literals], src[ip:ip+literals])
+					op += literals
+					return uint(count), uint(op), nil
+				}
+
+				if literals > oLimit-op || literals > count-ip-_LZF_TAIL {
+					return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid literal length")
+				}
+
+				// Emit literals (64-byte unrolled loop when both buffers have safe headroom).
+				inRem := count - ip
+
+				if literals <= oSafe64-op && inRem >= 64 && literals <= inRem-64 {
+					i := 0
+					for {
+						binary.LittleEndian.PutUint64(dst[op+i:], binary.LittleEndian.Uint64(src[ip+i:]))
+						binary.LittleEndian.PutUint64(dst[op+i+8:], binary.LittleEndian.Uint64(src[ip+i+8:]))
+						binary.LittleEndian.PutUint64(dst[op+i+16:], binary.LittleEndian.Uint64(src[ip+i+16:]))
+						binary.LittleEndian.PutUint64(dst[op+i+24:], binary.LittleEndian.Uint64(src[ip+i+24:]))
+						binary.LittleEndian.PutUint64(dst[op+i+32:], binary.LittleEndian.Uint64(src[ip+i+32:]))
+						binary.LittleEndian.PutUint64(dst[op+i+40:], binary.LittleEndian.Uint64(src[ip+i+40:]))
+						binary.LittleEndian.PutUint64(dst[op+i+48:], binary.LittleEndian.Uint64(src[ip+i+48:]))
+						binary.LittleEndian.PutUint64(dst[op+i+56:], binary.LittleEndian.Uint64(src[ip+i+56:]))
+						i += 64
+						if i >= literals {
+							break
+						}
+					}
+				} else {
+					i := 0
+					for {
+						binary.LittleEndian.PutUint64(dst[op+i:], binary.LittleEndian.Uint64(src[ip+i:]))
+						binary.LittleEndian.PutUint64(dst[op+i+8:], binary.LittleEndian.Uint64(src[ip+i+8:]))
+						i += 16
+						if i >= literals {
+							break
+						}
+					}
+				}
+
+				ip += literals
+				op += literals
+
+				if ip >= count {
+					return uint(ip), uint(op), errors.New("LZF inverse transform failed: missing final literal run")
+				}
+
+				token = int(src[ip])
+				ip++
+
+				if token < 0x30 {
+					continue
+				}
+			}
 		}
+
+		// Match token: 0011MMMM repeats the previous distance, while
+		// FFDDMMMM carries one to three explicit distance bytes.
+		distance := repeat
+		width := token >> 6
+
+		if width != 0 {
+			if width > count-ip {
+				return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated distance")
+			}
+
+			mask := uint32(1)<<(8*width) - 1
+			value := binary.LittleEndian.Uint32(src[ip:]) & mask
+			distance = int((value<<2)|uint32((token>>4)&3)) + _LZF_MIN_DISTANCE
+			ip += width
+		}
+
+		length := token & 15
+		if distance < _LZF_MIN_DISTANCE || distance > maxDistance || distance > op {
+			return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid distance")
+		}
+
+		if length == 15 {
+			extra, ok := readLengthLZF(src, &ip, count)
+			if !ok {
+				return uint(ip), uint(op), errors.New("LZF inverse transform failed: truncated match length")
+			}
+
+			length += extra
+		}
+
+		length += minMatch
+		if length > oLimit-op {
+			return uint(ip), uint(op), errors.New("LZF inverse transform failed: invalid match length")
+		}
+
+		ref := op - distance
+		repeat = distance
+
+		// For matches up to 20 bytes, a fixed 20-byte copy in 8/8/4-byte chunks
+		// is safe for all distance >= 8 because length >= 2 and length <= oend - op - 18
+		// imply op + 20 <= oend.
+		if length <= 20 {
+			binary.LittleEndian.PutUint64(dst[op:], binary.LittleEndian.Uint64(dst[ref:]))
+			binary.LittleEndian.PutUint64(dst[op+8:], binary.LittleEndian.Uint64(dst[ref+8:]))
+			binary.LittleEndian.PutUint32(dst[op+16:], binary.LittleEndian.Uint32(dst[ref+16:]))
+			op += length
+		} else {
+			mEnd := op + length
+
+			if distance >= 16 {
+				if mEnd <= oSafe64 {
+					for {
+						binary.LittleEndian.PutUint64(dst[op:], binary.LittleEndian.Uint64(dst[ref:]))
+						binary.LittleEndian.PutUint64(dst[op+8:], binary.LittleEndian.Uint64(dst[ref+8:]))
+						binary.LittleEndian.PutUint64(dst[op+16:], binary.LittleEndian.Uint64(dst[ref+16:]))
+						binary.LittleEndian.PutUint64(dst[op+24:], binary.LittleEndian.Uint64(dst[ref+24:]))
+						binary.LittleEndian.PutUint64(dst[op+32:], binary.LittleEndian.Uint64(dst[ref+32:]))
+						binary.LittleEndian.PutUint64(dst[op+40:], binary.LittleEndian.Uint64(dst[ref+40:]))
+						binary.LittleEndian.PutUint64(dst[op+48:], binary.LittleEndian.Uint64(dst[ref+48:]))
+						binary.LittleEndian.PutUint64(dst[op+56:], binary.LittleEndian.Uint64(dst[ref+56:]))
+						op += 64
+						ref += 64
+						if op >= mEnd {
+							break
+						}
+					}
+				} else {
+					for {
+						binary.LittleEndian.PutUint64(dst[op:], binary.LittleEndian.Uint64(dst[ref:]))
+						binary.LittleEndian.PutUint64(dst[op+8:], binary.LittleEndian.Uint64(dst[ref+8:]))
+						op += 16
+						ref += 16
+						if op >= mEnd {
+							break
+						}
+					}
+				}
+			} else {
+				for {
+					binary.LittleEndian.PutUint64(dst[op:], binary.LittleEndian.Uint64(dst[ref:]))
+					op += 8
+					ref += 8
+					if op >= mEnd {
+						break
+					}
+				}
+			}
+
+			op = mEnd
+		}
+
+		if ip >= count {
+			break
+		}
+
+		token = int(src[ip])
+		ip++
 	}
 
 	return uint(ip), uint(op), errors.New("LZF inverse transform failed: missing final literal run")

@@ -857,7 +857,9 @@ func (this *LZXCodec) inverseV8(src, dst []byte) (uint, uint, error) {
 			}
 
 			// Emit literals
-			if dstIdx+litLen >= dstEnd {
+			if litLen <= 16 && dstIdx+16 <= dstLimit && srcIdx+16 <= len(src) {
+				copy(dst[dstIdx:dstIdx+16], src[srcIdx:srcIdx+16])
+			} else if dstIdx+litLen >= dstEnd {
 				copy(dst[dstIdx:], src[srcIdx:srcIdx+litLen])
 			} else {
 				emitLiteralsLZ(src[srcIdx:srcIdx+litLen], dst[dstIdx:])
@@ -883,15 +885,20 @@ func (this *LZXCodec) inverseV8(src, dst []byte) (uint, uint, error) {
 
 		// Copy match
 		if dist >= 16 {
-			for {
-				// The decoder reserves trailing padding for this 16-byte copy,
-				// which may write up to 15 bytes past mEnd.
-				copy(dst[dstIdx:], dst[ref:ref+16])
-				ref += 16
-				dstIdx += 16
+			if mLen <= 16 {
+				// The decoder reserves 16 bytes past dstEnd, and mLen >= 2 implies dstIdx+16 <= len(dst).
+				copy(dst[dstIdx:dstIdx+16], dst[ref:ref+16])
+			} else {
+				for {
+					// The decoder reserves trailing padding for this 16-byte copy,
+					// which may write up to 15 bytes past mEnd.
+					copy(dst[dstIdx:dstIdx+16], dst[ref:ref+16])
+					ref += 16
+					dstIdx += 16
 
-				if dstIdx >= mEnd {
-					break
+					if dstIdx >= mEnd {
+						break
+					}
 				}
 			}
 		} else {
@@ -1035,7 +1042,9 @@ func (this *LZXCodec) inverseV7(src, dst []byte) (uint, uint, error) {
 			}
 
 			// Emit literals
-			if dstIdx+litLen >= dstEnd {
+			if litLen <= 16 && dstIdx+16 <= dstLimit && srcIdx+16 <= len(src) {
+				copy(dst[dstIdx:dstIdx+16], src[srcIdx:srcIdx+16])
+			} else if dstIdx+litLen >= dstEnd {
 				copy(dst[dstIdx:], src[srcIdx:srcIdx+litLen])
 			} else {
 				emitLiteralsLZ(src[srcIdx:srcIdx+litLen], dst[dstIdx:])
@@ -1061,15 +1070,20 @@ func (this *LZXCodec) inverseV7(src, dst []byte) (uint, uint, error) {
 
 		// Copy match
 		if dist >= 16 {
-			for {
-				// The decoder reserves trailing padding for this 16-byte copy,
-				// which may write up to 15 bytes past mEnd.
-				copy(dst[dstIdx:], dst[ref:ref+16])
-				ref += 16
-				dstIdx += 16
+			if mLen <= 16 {
+				// The decoder reserves 16 bytes past dstEnd, and mLen >= 2 implies dstIdx+16 <= len(dst).
+				copy(dst[dstIdx:dstIdx+16], dst[ref:ref+16])
+			} else {
+				for {
+					// The decoder reserves trailing padding for this 16-byte copy,
+					// which may write up to 15 bytes past mEnd.
+					copy(dst[dstIdx:dstIdx+16], dst[ref:ref+16])
+					ref += 16
+					dstIdx += 16
 
-				if dstIdx >= mEnd {
-					break
+					if dstIdx >= mEnd {
+						break
+					}
 				}
 			}
 		} else {
