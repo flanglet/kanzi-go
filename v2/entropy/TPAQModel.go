@@ -623,29 +623,27 @@ func (this *tpaqModel) computePrediction(update bool, bit byte) {
 			} else {
 				p = this.sse1.Get(y, p, sse1Ctx)
 			}
-		} else {
-			if this.binCount >= (this.pos >> 2) {
-				var pSse int
+		} else if (this.bsVersion >= 8) || (this.binCount >= (this.pos >> 2)) {
+			var pSse int
 
-				if this.useDeadband {
-					pSse = this.sse0.GetLogit(y, this.mlogit, int(c))
-				} else {
-					pSse = this.sse0.Get(y, p, int(c))
-				}
-
-				p = (3*pSse + p) >> 2
-				p = (3*this.sse1.Get(y, p, sse1Ctx) + p) >> 2
+			if this.useDeadband {
+				pSse = this.sse0.GetLogit(y, this.mlogit, int(c))
 			} else {
-				var pSse int
-
-				if this.useDeadband {
-					pSse = this.sse1.GetLogit(y, this.mlogit, sse1Ctx)
-				} else {
-					pSse = this.sse1.Get(y, p, sse1Ctx)
-				}
-
-				p = (3*pSse + p) >> 2
+				pSse = this.sse0.Get(y, p, int(c))
 			}
+
+			p = (3*pSse + p) >> 2
+			p = (3*this.sse1.Get(y, p, sse1Ctx) + p) >> 2
+		} else {
+			var pSse int
+
+			if this.useDeadband {
+				pSse = this.sse1.GetLogit(y, this.mlogit, sse1Ctx)
+			} else {
+				pSse = this.sse1.Get(y, p, sse1Ctx)
+			}
+
+			p = (3*pSse + p) >> 2
 		}
 	}
 
@@ -816,20 +814,6 @@ func (this *tpaqModel) prepareBytePrediction() {
 				this.ctx6 = hashTPAQ(h1<<2, h2>>2)
 			}
 		}
-
-		// In fixed-width records, the byte above often predicts the next byte.
-		// Require three equal-length lines before using a column-specific
-		// context and mixer to avoid accidental matches in ordinary text.
-		if uint32(this.pos) < this.recordEnd {
-			col := this.pos - this.lineStart
-			above := int32(this.buffer[(this.pos-this.stride)&this.bufferMask])
-			this.ctx5 = createContext(5, int32(uint32(col)*0x9E3779B1)^(above<<16)^(this.c4&0xFFFF))
-			idx := ((col*257 + (this.c4 & 0xFF)) << 1) & this.mixersMask
-			if this.contextMatchLen != 0 {
-				idx++
-			}
-			this.mixer = &this.mixers[idx]
-		}
 	} else {
 		// Mostly binary
 		this.ctx4 = createContext(_TPAQ_HASH+this.contextMatchLen, this.c4^(this.c4&0x000FFFFF))
@@ -842,6 +826,23 @@ func (this *tpaqModel) prepareBytePrediction() {
 				this.ctx6 = hashTPAQ(this.c4&_TPAQ_MASK_FFFF0000, this.c8>>16)
 			}
 		}
+	}
+
+	// In fixed-width records, the byte above often predicts the next byte.
+	// Require three equal-length lines before using a column-specific
+	// context and mixer to avoid accidental matches in ordinary text.
+	if (this.extra || this.binCount < this.pos>>2) && uint32(this.pos) < this.recordEnd {
+		col := this.pos - this.lineStart
+		above := int32(this.buffer[(this.pos-this.stride)&this.bufferMask])
+		if this.extra && this.bsVersion >= 8 {
+			this.ctx4 = createContext(_TPAQ_HASH+this.contextMatchLen, this.c4^(this.c4&0x000FFFFF))
+		}
+		this.ctx5 = createContext(5, int32(uint32(col)*0x9E3779B1)^(above<<16)^(this.c4&0xFFFF))
+		idx := ((col*257 + (this.c4 & 0xFF)) << 1) & this.mixersMask
+		if this.contextMatchLen != 0 {
+			idx++
+		}
+		this.mixer = &this.mixers[idx]
 	}
 
 	this.computePrediction(false, this.pendingSseBit)
