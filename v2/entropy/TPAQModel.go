@@ -252,7 +252,7 @@ func newTPAQModel(ctx *map[string]any, extra bool) (*tpaqModel, error) {
 	this := &tpaqModel{
 		extra:                extra,
 		minBypassLength:      6,
-		minBypassProbability: 3900,
+		minBypassProbability: 4000,
 	}
 	statesSize := uint(1) << 28
 	mixersSize := uint(1) << 12
