@@ -794,10 +794,6 @@ func (this *textCodec1) Forward(src, dst []byte) (uint, uint, error) {
 		return 0, 0, errors.New("Input is not text, skip")
 	}
 
-	if this.ctx != nil {
-		(*this.ctx)["dataType"] = internal.DT_TEXT
-	}
-
 	this.reset(count)
 	srcEnd := count
 	dstEnd := this.MaxEncodedLen(count)
@@ -934,6 +930,15 @@ func (this *textCodec1) Forward(src, dst []byte) (uint, uint, error) {
 
 	if err == nil && srcIdx != srcEnd {
 		err = fmt.Errorf("Text transform failed. Source index: %d, expected: %d", srcIdx, srcEnd)
+	}
+
+	// Require at least 6.25% reduction so marginal transforms do not hurt downstream stages.
+	if err == nil && dstIdx >= count-(count>>4) {
+		err = errors.New("Text forward transform skip: insufficient compression")
+	}
+
+	if err == nil && this.ctx != nil {
+		(*this.ctx)["dataType"] = internal.DT_TEXT
 	}
 
 	return uint(srcIdx), uint(dstIdx), err
@@ -1449,10 +1454,6 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 		return uint(0), uint(0), errors.New("Input is not text, skip")
 	}
 
-	if this.ctx != nil {
-		(*this.ctx)["dataType"] = internal.DT_TEXT
-	}
-
 	this.reset(count)
 	srcEnd := count
 	dstEnd := this.MaxEncodedLen(count)
@@ -1628,6 +1629,15 @@ func (this *textCodec2) Forward(src, dst []byte) (uint, uint, error) {
 
 	if err == nil && srcIdx != srcEnd {
 		err = fmt.Errorf("Text transform failed. Source index: %d, expected: %d", srcIdx, srcEnd)
+	}
+
+	// Require at least 6.25% reduction so marginal transforms do not hurt downstream stages.
+	if err == nil && dstIdx >= count-(count>>4) {
+		err = errors.New("Text forward transform skip: insufficient compression")
+	}
+
+	if err == nil && this.ctx != nil {
+		(*this.ctx)["dataType"] = internal.DT_TEXT
 	}
 
 	return uint(srcIdx), uint(dstIdx), err

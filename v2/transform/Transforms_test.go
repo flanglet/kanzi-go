@@ -437,6 +437,7 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 		var vocab bytes.Buffer
 		vocab.Grow(1024 * 256)
 
+		// Repeat enough times for both versions to clear the 6.25% reduction threshold.
 		for range 2 {
 			for w := range 18000 {
 				var word [7]byte
@@ -506,7 +507,8 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 		vocab.Grow(1024 * 256)
 		escChars := [6]byte{0x0E, 0x0F, 0x1C, 0x1D, 0x1E, 0x1F}
 
-		for pass := range 2 {
+		// TextCodec1 needs an extra repetition to offset its longer word indices and clear 6.25%.
+		for pass := range 3 {
 			for w := range 22000 {
 				var word [7]byte
 				n := w
@@ -549,6 +551,26 @@ func TestTextCodecSelfDescribing(t *testing.T) {
 			dec := make([]byte, len(src))
 			if _, w, err := codec.Inverse(out[:written], dec); err != nil || int(w) != len(src) || !bytes.Equal(src, dec) {
 				t.Fatalf("TextCodec1 v%d large-vocabulary round-trip failed: %v", ver, err)
+			}
+		}
+
+		// A single pass of unique words has < 6.25% reduction and must be rejected cleanly.
+		onePass := src[:len(src)/3]
+
+		for encType := 1; encType <= 2; encType++ {
+			ctx := map[string]any{"textcodec": encType, "bsVersion": uint(8), "blockSize": uint(len(onePass))}
+			codec, err := NewTextCodecWithCtx(&ctx)
+			if err != nil {
+				t.Fatalf("TextCodec%d init failed: %v", encType, err)
+			}
+
+			out := make([]byte, codec.MaxEncodedLen(len(onePass)))
+			if _, _, err = codec.Forward(onePass, out); err == nil {
+				t.Fatalf("TextCodec%d should reject block with < 6.25%% reduction", encType)
+			}
+
+			if _, hasDataType := ctx["dataType"]; hasDataType {
+				t.Fatalf("rejected TextCodec%d forward should not mark dataType as DT_TEXT", encType)
 			}
 		}
 	}
