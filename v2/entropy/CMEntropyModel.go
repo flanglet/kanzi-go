@@ -32,7 +32,7 @@ type cmEntropyModel struct {
 	runMask   int
 	bsVersion uint
 	counter1  [256][257]uint16
-	counter2  [1024][17]int32
+	counter2  [1536][17]int32
 }
 
 func resolveCMVersion(ctx *map[string]any) (uint, error) {
@@ -62,7 +62,7 @@ func newCMEntropyModel(ctx *map[string]any, forceV8 bool) (*cmEntropyModel, erro
 	sseCount := 512
 	if bsVersion >= 8 {
 		offset = 2048
-		sseCount = 1024
+		sseCount = 1536
 	}
 	last := int32(65536)
 	if bsVersion >= 7 {

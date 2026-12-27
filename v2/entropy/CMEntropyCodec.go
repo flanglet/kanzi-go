@@ -155,11 +155,7 @@ func (this *CMEntropyEncoder) Write(block []byte) (int, error) {
 		this.outIdx = 0
 
 		for _, v := range chunk {
-			c1Zero := 0
-			if c1 == 0 {
-				c1Zero = 0x200
-			}
-			c1ZeroRun := runMask | c1Zero
+			c1WithSentinel := 0x100 | int(c1)
 
 			bits := uint(v) + 256
 			for shift := uint(7); ; shift-- {
@@ -170,7 +166,19 @@ func (this *CMEntropyEncoder) Write(block []byte) (int, error) {
 				a := int(pc1[256])
 				b := int(pc1[c1])
 				p := (13*(a+b) + 6*int(pc1[c2])) >> 5
-				sseCtx := (int(ctx) | c1ZeroRun) & 0x3FF
+				// Track whether the bits of the current byte seen so far still match the previous
+				// byte c1, and if so, whether c1's next bit is 0 or 1. This lets SSE predict byte
+				// repeats directly and stop predicting a repeat as soon as any bit differs from c1:
+				// - shifted: shifts (0x100 | c1) right to the current bit position so (shifted >> 1)
+				//   matches ctx when all prior bits equal c1, and (shifted & 1) is c1's current bit.
+				// - c1Match: selects the SSE bank (0 = already differed from c1, 0x200 = matches c1
+				//   so far and c1's bit is 0, 0x400 = matches c1 so far and c1's bit is 1).
+				shifted := c1WithSentinel >> shift
+				c1Match := 0
+				if (shifted >> 1) == int(ctx) {
+					c1Match = 0x200 << (shifted & 1)
+				}
+				sseCtx := int(ctx) | runMask | c1Match
 				idx := (p >> 12) & 15
 				pc2 := &m.counter2[sseCtx]
 				pred := (p + p + 3*(int(pc2[idx])+int(pc2[idx+1])) + 64) >> 7
@@ -357,19 +365,20 @@ func (this *CMEntropyDecoder) readV8(block []byte) (int, error) {
 		out := block[startChunk : startChunk+chunkSize]
 
 		for i := range out {
-			c1Zero := 0
-			if c1 == 0 {
-				c1Zero = 0x200
-			}
-			c1ZeroRun := runMask | c1Zero
+			c1WithSentinel := 0x100 | int(c1)
 			ctx := byte(1)
 
-			for range 8 {
+			for bp := uint(7); ; bp-- {
 				pc1 := &m.counter1[ctx]
 				a := int(pc1[256])
 				bVal := int(pc1[c1])
 				p := (13*(a+bVal) + 6*int(pc1[c2])) >> 5
-				sseCtx := (int(ctx) | c1ZeroRun) & 0x3FF
+				shifted := c1WithSentinel >> bp
+				c1Match := 0
+				if (shifted >> 1) == int(ctx) {
+					c1Match = 0x200 << (shifted & 1)
+				}
+				sseCtx := int(ctx) | runMask | c1Match
 				idx := (p >> 12) & 15
 				pc2 := &m.counter2[sseCtx]
 				pred := (p + p + 3*(int(pc2[idx])+int(pc2[idx+1])) + 64) >> 7
@@ -400,6 +409,9 @@ func (this *CMEntropyDecoder) readV8(block []byte) (int, error) {
 					if rng < _CM_MIN_RANGE {
 						rng, code, inIdx = cmDecodeRenormV8(rng, code, data, inIdx)
 					}
+				}
+				if bp == 0 {
+					break
 				}
 			}
 
