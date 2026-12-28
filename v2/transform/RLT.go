@@ -43,20 +43,33 @@ const (
 
 // RLT a Run Length Transform with escape symbol
 type RLT struct {
-	ctx *map[string]any
+	ctx       *map[string]any
+	bsVersion uint
 }
 
 // NewRLT creates a new instance of RLT
 func NewRLT() (*RLT, error) {
-	this := &RLT{}
+	this := &RLT{bsVersion: 8}
 	return this, nil
 }
 
 // NewRLTWithCtx creates a new instance of RLT using a
 // configuration map as parameter.
 func NewRLTWithCtx(ctx *map[string]any) (*RLT, error) {
-	this := &RLT{}
-	this.ctx = ctx
+	bsVersion := uint(8)
+
+	if ctx != nil {
+		if val, containsKey := (*ctx)["bsVersion"]; containsKey {
+			var ok bool
+			bsVersion, ok = val.(uint)
+
+			if !ok {
+				return nil, errors.New("RLT: invalid bitstream version type")
+			}
+		}
+	}
+
+	this := &RLT{ctx: ctx, bsVersion: bsVersion}
 	return this, nil
 }
 
@@ -81,7 +94,7 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 	}
 
 	dt := internal.DT_UNDEFINED
-	minRun := _RLT_RUN_THRESHOLD + 2 // 5 by default; 4 for TPAQX
+	isTPAQ := false
 
 	if this.ctx != nil {
 		if val, containsKey := (*this.ctx)["dataType"]; containsKey {
@@ -102,9 +115,7 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 				return 0, 0, errors.New("RLT forward transform failed: invalid entropy type")
 			}
 			entropyType := strings.ToUpper(entropyName)
-			if entropyType == "TPAQX" {
-				minRun = _RLT_RUN_THRESHOLD + 1
-			}
+			isTPAQ = (entropyType == "TPAQ") || (entropyType == "TPAQX")
 		}
 	}
 
@@ -120,6 +131,28 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 
 		if dt == internal.DT_DNA || dt == internal.DT_BASE64 || dt == internal.DT_UTF8 {
 			return 0, 0, fmt.Errorf("RLT forward transform skip")
+		}
+	}
+
+	minRun := 4
+
+	if isTPAQ {
+		binBytes := 0
+		maxFreq := 0
+
+		for i, f := range &freqs {
+			if f > maxFreq {
+				maxFreq = f
+			}
+			if i >= 128 {
+				binBytes += f
+			}
+		}
+
+		// Keep 4-byte runs as literals for TPAQ on text/structured data (binBytes < 12.5%)
+		// and on heavily skewed blocks (maxFreq >= 50%); encode them on binaries.
+		if binBytes < (len(src)>>3) || maxFreq >= (len(src)>>1) {
+			minRun = 5
 		}
 	}
 
@@ -144,6 +177,8 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 	srcEnd8 := srcEnd - 8
 	res := true
 	dst[dstIdx] = escape
+	dstIdx++
+	dst[dstIdx] = byte(minRun)
 	dstIdx++
 	const MASK_01_6 uint64 = (0x00000101 << 32) | 0x01010101
 	const MASK_80_6 uint64 = (0x00008080 << 32) | 0x80808080
@@ -420,6 +455,22 @@ func (this *RLT) Inverse(src, dst []byte) (uint, uint, error) {
 	srcIdx++
 	var err error
 
+	// Older streams have no minimum field and allow runs of four.
+	minRun := 4
+
+	if this.bsVersion >= 8 {
+		if srcIdx >= srcEnd {
+			return uint(srcIdx), uint(dstIdx), errors.New("RLT inverse transform failed: invalid data")
+		}
+
+		minRun = int(src[srcIdx])
+		srcIdx++
+
+		if minRun != 4 && minRun != 5 {
+			return uint(srcIdx), uint(dstIdx), errors.New("RLT inverse transform failed: invalid minimum run length")
+		}
+	}
+
 	if srcIdx >= srcEnd {
 		return uint(srcIdx), uint(dstIdx), errors.New("RLT inverse transform failed: invalid data")
 	}
@@ -432,7 +483,7 @@ func (this *RLT) Inverse(src, dst []byte) (uint, uint, error) {
 			return uint(srcIdx), uint(dstIdx), errors.New("RLT inverse transform failed: input starts with a run")
 		}
 
-		if srcIdx >= srcEnd {
+		if srcIdx >= srcEnd || dstIdx >= dstEnd {
 			return uint(srcIdx), uint(dstIdx), errors.New("RLT inverse transform failed: invalid data")
 		}
 
@@ -502,7 +553,7 @@ func (this *RLT) Inverse(src, dst []byte) (uint, uint, error) {
 		run += (_RLT_RUN_THRESHOLD - 1)
 
 		// Sanity check
-		if run > _RLT_MAX_RUN || dstIdx+run > dstEnd {
+		if run < minRun-1 || run > _RLT_MAX_RUN || run > dstEnd-dstIdx || dstIdx == 0 {
 			err = errors.New("RLT inverse transform failed: invalid run length")
 			break
 		}
