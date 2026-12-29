@@ -286,7 +286,7 @@ func (this *AliasCodec) Forward(src, dst []byte) (uint, uint, error) {
 		}
 
 		// Preserve the column streams produced by REC for the following LZ stage.
-		if (dt == internal.DT_EXE) || (dt == internal.DT_BIN) || (dt == internal.DT_REC) {
+		if (dt == internal.DT_EXE) || (dt == internal.DT_BIN) || (dt == internal.DT_RECORD) {
 			return 0, 0, errors.New("Alias Codec: forward transform skip, binary data")
 		}
 

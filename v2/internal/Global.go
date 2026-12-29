@@ -33,7 +33,7 @@ const (
 	DT_BIN            DataType = 7
 	DT_UTF8           DataType = 8
 	DT_SMALL_ALPHABET DataType = 9
-	DT_REC            DataType = 10
+	DT_RECORD         DataType = 10
 )
 
 var (
