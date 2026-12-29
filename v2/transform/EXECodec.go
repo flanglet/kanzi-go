@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math/bits"
 
 	internal "github.com/flanglet/kanzi-go/v2/internal"
 )
@@ -193,6 +194,11 @@ func (this *EXECodec) forwardX86(src, dst []byte, codeStart, codeEnd int) (uint,
 		dstIdx += codeStart
 	}
 
+	// Estimate distinct offsets and targets with the same 16-bit hash.
+	// Relocated copies of code can share offsets but have different targets.
+	const hash uint32 = 0x9E3779B1
+	var relative, absolute [1 << 11]uint32
+
 	for srcIdx < codeEnd && dstIdx < dstEnd {
 		if codeEnd-srcIdx >= 8 && dstEnd-dstIdx >= 8 && !exeHasSpecial(binary.LittleEndian.Uint64(src[srcIdx:])) {
 			copy(dst[dstIdx:dstIdx+8], src[srcIdx:srcIdx+8])
@@ -271,6 +277,10 @@ func (this *EXECodec) forwardX86(src, dst []byte, codeStart, codeEnd int) (uint,
 			addr -= (-offset & _EXE_X86_ADDR_MASK)
 		}
 
+		h1 := (uint32(offset) * hash) >> 16
+		h2 := (uint32(addr) * hash) >> 16
+		relative[h1>>5] |= 1 << (h1 & 31)
+		absolute[h2>>5] |= 1 << (h2 & 31)
 		dst[dstIdx] = src[srcIdx]
 		binary.BigEndian.PutUint32(dst[dstIdx+1:], uint32(addr^_EXE_MASK_ADDRESS))
 		srcIdx += 5
@@ -301,6 +311,19 @@ func (this *EXECodec) forwardX86(src, dst []byte, codeStart, codeEnd int) (uint,
 	// Cap expansion due to false positives
 	if dstIdx > count+(count/50) {
 		return uint(srcIdx), uint(dstIdx), errors.New("ExeCodec forward transform skip: Too many false positives")
+	}
+
+	// Reject conversions that make addresses less repetitive. Ignore small
+	// occupancy differences, especially when both bitmaps are nearly full.
+	relativeCount, absoluteCount := 0, 0
+
+	for i := range relative {
+		relativeCount += bits.OnesCount32(relative[i])
+		absoluteCount += bits.OnesCount32(absolute[i])
+	}
+
+	if absoluteCount > relativeCount+256 {
+		return uint(srcIdx), uint(dstIdx), errors.New("ExeCodec forward transform skip: Absolute addresses are less repetitive")
 	}
 
 	return uint(count), uint(dstIdx), nil
