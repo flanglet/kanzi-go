@@ -285,7 +285,8 @@ func (this *AliasCodec) Forward(src, dst []byte) (uint, uint, error) {
 			return 0, 0, errors.New("Alias Codec: forward transform skip, binary data")
 		}
 
-		if (dt == internal.DT_EXE) || (dt == internal.DT_BIN) {
+		// Preserve the column streams produced by REC for the following LZ stage.
+		if (dt == internal.DT_EXE) || (dt == internal.DT_BIN) || (dt == internal.DT_REC) {
 			return 0, 0, errors.New("Alias Codec: forward transform skip, binary data")
 		}
 
@@ -294,9 +295,29 @@ func (this *AliasCodec) Forward(src, dst []byte) (uint, uint, error) {
 		}
 	}
 
-	// Find missing 1-byte symbols
+	// Accumulate the histogram in 64 KiB chunks. PACK needs at least 16 unused
+	// symbols, so once 241 distinct bytes appear, no suffix can make PACK viable.
+	const chunkSize = 1 << 16
 	var freqs0 [256]int
-	internal.ComputeHistogram(src[:], freqs0[:], true, false)
+	pos := 0
+
+	for len(src)-pos > chunkSize {
+		internal.ComputeHistogram(src[pos:pos+chunkSize], freqs0[:], true, false)
+		pos += chunkSize
+		distinct := 0
+
+		for _, freq := range freqs0[:] {
+			if freq != 0 {
+				distinct++
+			}
+		}
+
+		if distinct > 240 {
+			return 0, 0, errors.New("Alias Codec: forward transform skip, not enough free slots")
+		}
+	}
+
+	internal.ComputeHistogram(src[pos:], freqs0[:], true, false)
 	n0 := 0
 	var absent [256]int
 	var present [256]int
