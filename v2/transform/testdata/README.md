@@ -1,9 +1,9 @@
 # RLT reference encodings
 
-`rlt-reference.json` was generated with `generate_rlt_reference.py` from
-C++ commit `dea1082f` plus the RLT policy update that gives TPAQX a four-byte
-minimum run and uses five bytes for other coders. The `src/transform/RLT.cpp`
-Git blob was `19a2c766d0c80626e12628fa9ecb13fbffc3b164`.
+`rlt-reference.json` was generated with `generate_rlt_reference.py` from the
+v8 C++ `RLT` implementation (2-byte `[escape, minRun]` header, `minRun = 4` by
+default, and `minRun = 5` for `TPAQ`/`TPAQX` except on non-skewed binary blocks
+with `binBytes >= 12.5%` and `maxFreq < 50%`).
 The fixtures record input segments, entropy context, acceptance, consumed and
 written counts, and exact output bytes, including rejected encodings near the
 minimum-savings boundary.
