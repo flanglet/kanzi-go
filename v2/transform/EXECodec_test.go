@@ -70,23 +70,21 @@ func setPECodeLength(data []byte, codeLen int) {
 }
 
 func fillX86Code(data []byte, codeStart, codeLen int) {
+	target := codeStart + codeLen
+
 	for i := codeStart; i+5 <= codeStart+codeLen; i += 5 {
 		data[i] = 0xE8
-		data[i+1] = 0
-		data[i+2] = 0
-		data[i+3] = 0
-		data[i+4] = 0
+		writeInt32LE(data[i+1:], target-i)
 	}
 }
 
 func fillX86ExpandedCode(data []byte, codeStart, codeLen int) {
+	target := codeStart + codeLen
+
 	for i := codeStart; i+8 <= codeStart+codeLen; i += 8 {
 		escaped := ((i - codeStart) >> 3) < 24
 		data[i] = 0xE8
-		data[i+1] = 0
-		data[i+2] = 0
-		data[i+3] = 0
-		data[i+4] = 0
+		writeInt32LE(data[i+1:], target-i)
 
 		if escaped {
 			data[i+5] = _EXE_X86_ESCAPE

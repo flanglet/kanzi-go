@@ -1683,6 +1683,138 @@ func TestLZPX(t *testing.T) {
 	}
 }
 
+func TestRLTHeader(t *testing.T) {
+	// Code 1 always means four bytes and is invalid for a minimum of five.
+	for version := uint(7); version <= 9; version++ {
+		ctx := map[string]any{"bsVersion": version}
+		codec, err := NewRLTWithCtx(&ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		for n := 3; n <= 6; n++ {
+			encoded := []byte{0, byte(n), 65, 0, 1}
+			decoded := make([]byte, 8)
+			start := 0
+			if version < 8 {
+				start = 1
+			}
+			encoded[start] = 0
+			valid := (version < 8) || (n == 4)
+			_, written, err := codec.Inverse(encoded[start:], decoded)
+
+			if (err == nil) != valid {
+				t.Fatalf("version=%d minRun=%d: got err=%v, want valid=%v", version, n, err, valid)
+			}
+			if valid && (written != 4 || !bytes.Equal(decoded[:4], []byte("AAAA"))) {
+				t.Fatalf("version=%d minRun=%d: written=%d decoded=%q", version, n, written, decoded[:written])
+			}
+		}
+	}
+
+	// Exercise four-byte runs in both the main loop and the tail.
+	names := []string{"", "NONE", "HUFFMAN", "tpaq", "TPAQX"}
+
+	for i, name := range names {
+		standalone, err := NewRLT()
+		if err != nil {
+			t.Fatal(err)
+		}
+		codec := standalone
+		if i > 0 {
+			cfg := map[string]any{"entropy": name}
+			codec, err = NewRLTWithCtx(&cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+
+		data := bytes.Repeat([]byte{0xFE}, 32)
+		for j := 4; j < 28; j++ {
+			data[j] = 0xFD
+		}
+		buf := make([]byte, 64)
+		result := make([]byte, 32)
+		minimum := byte(4)
+		wantLen := uint(11)
+		if i >= 3 {
+			minimum = 5
+			wantLen = 13
+		}
+
+		_, written, err := codec.Forward(data, buf)
+		if err != nil || buf[1] != minimum || written != wantLen {
+			t.Fatalf("entropy=%q: written=%d minRun=%d err=%v", name, written, buf[1], err)
+		}
+
+		_, decWritten, err := standalone.Inverse(buf[:written], result)
+		if err != nil || decWritten != 32 || !bytes.Equal(data, result) {
+			t.Fatalf("entropy=%q inverse failed: written=%d err=%v", name, decWritten, err)
+		}
+	}
+
+	// Non-skewed binary blocks (binBytes >= 12.5%, maxFreq < 50%) should select minRun = 4 even for TPAQ.
+	{
+		binCfg := map[string]any{"entropy": "TPAQ"}
+		binEncoder, err := NewRLTWithCtx(&binCfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		standalone, err := NewRLT()
+		if err != nil {
+			t.Fatal(err)
+		}
+		binData := make([]byte, 32)
+		for k := range 8 {
+			for j := range 4 {
+				binData[4*k+j] = byte(0x80 + k)
+			}
+		}
+		binBuf := make([]byte, 64)
+		binOut := make([]byte, 32)
+
+		_, written, err := binEncoder.Forward(binData, binBuf)
+		if err != nil || binBuf[1] != 4 || written != 26 {
+			t.Fatalf("TPAQ binary minRun: written=%d minRun=%d err=%v", written, binBuf[1], err)
+		}
+
+		_, decWritten, err := standalone.Inverse(binBuf[:written], binOut)
+		if err != nil || decWritten != 32 || !bytes.Equal(binData, binOut) {
+			t.Fatalf("TPAQ binary inverse failed: written=%d err=%v", decWritten, err)
+		}
+	}
+
+	// Even a legacy context must emit the current format.
+	ctx := map[string]any{"bsVersion": uint(7), "entropy": "TPAQX"}
+	codec, err := NewRLTWithCtx(&ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := bytes.Repeat([]byte{0xFE}, 32)
+	dst := make([]byte, 64)
+
+	_, written, err := codec.Forward(src, dst)
+	if err != nil || written != 5 || dst[1] != 5 || dst[4] != 29 {
+		t.Fatalf("legacy context forward: written=%d minRun=%d code=%d err=%v", written, dst[1], dst[4], err)
+	}
+
+	current, err := NewRLT()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dst[4] = 2
+	restored := make([]byte, 32)
+	if _, decWritten, err := current.Inverse(dst[:5], restored); err != nil || decWritten != 5 {
+		t.Fatalf("code 2 inverse: written=%d err=%v", decWritten, err)
+	}
+
+	for size := 1; size <= 2; size++ {
+		if _, _, err := current.Inverse(dst[:size], restored); err == nil {
+			t.Fatalf("accepted truncated RLT stream of size %d", size)
+		}
+	}
+}
+
 // Fixed structural truncations complement the targeted malformed-token tests.
 // Unframed transforms may accept a prefix as a shorter valid block; every case
 // must still return bounded counts and respect the destination slice.
