@@ -27,10 +27,11 @@ const (
 	_LZPX_MIN_CHUNK_SIZE   = 33 // bitmap plus at least one end-of-block token
 	_LZPX_MIN_MATCH        = 2
 	_LZPX_MIN_ABSENT_CODES = 16
+	_LZPX_NUMERIC_MASK     = 0xFFFFF0F0 // Keep the high nibbles of the two older bytes and both recent bytes.
 )
 
 // LZPXCodec implements the Lempel-Ziv Predict Extra transform. The block
-// header stores minMatch-2 in its low 6 bits and selects stride 8 with its high bit.
+// header specifies the minimum match length, numeric mask and hash stride.
 type LZPXCodec struct {
 	hashes     []int32
 	hashes64   []uint64
@@ -66,8 +67,9 @@ func (this *LZPXCodec) MaxEncodedLen(srcLen int) int {
 // Forward encodes the input using one minimum-match value per transform block
 // and a literal alphabet for each internal chunk.
 //
-// The block header stores minMatch-2 in its low 6 bits; its high bit selects
-// stride 8. Each chunk starts with a 256-bit literal bitmap (least significant bit first).
+// Header bits 0-3 store minMatch-2 (lengths 2-17). Bits 4-5 are reserved.
+// Bit 6 selects the numeric mask and bit 7 selects stride 8.
+// Each chunk starts with a 256-bit literal bitmap (least significant bit first).
 // Absent bytes are split into:
 // - codes[0]: end-of-chunk marker
 // - codes[1..nbCodes-3]: 1-byte short matches [minMatch .. maxShort]
@@ -94,7 +96,12 @@ func (this *LZPXCodec) Forward(src, dst []byte) (uint, uint, error) {
 	hashes := this.hashes64
 	stride := this.hashStride
 	dstIdx := 0
-	header := (_LZPX_MIN_MATCH - 2) & 0x3F
+	header := (_LZPX_MIN_MATCH - 2) & 0x0F
+	mask := uint32(0xFFFFFFFF)
+	if maskNumericLog(src) {
+		header |= 0x40
+		mask = _LZPX_NUMERIC_MASK
+	}
 	if stride == 8 {
 		header |= 0x80
 	}
@@ -174,7 +181,7 @@ func (this *LZPXCodec) Forward(src, dst []byte) (uint, uint, error) {
 		// Main loop
 		for srcIdx < end {
 			length := 0
-			h := lzpxHash(binary.LittleEndian.Uint32(src[srcIdx-4:]))
+			h := lzpxHash(binary.LittleEndian.Uint32(src[srcIdx-4:]) & mask)
 			entry := hashes[h]
 			ref := int(entry >> 16)
 			var tag uint16
@@ -188,7 +195,7 @@ func (this *LZPXCodec) Forward(src, dst []byte) (uint, uint, error) {
 				length = lzpxFindMatch(src, srcIdx, ref, limit)
 
 				if stride == 8 && length >= _LZPX_MIN_MATCH && srcIdx+length+1 < end {
-					h2 := lzpxHash(binary.LittleEndian.Uint32(src[srcIdx-3:]))
+					h2 := lzpxHash(binary.LittleEndian.Uint32(src[srcIdx-3:]) & mask)
 					entry2 := hashes[h2]
 					ref2 := int(entry2 >> 16)
 
@@ -269,7 +276,7 @@ func (this *LZPXCodec) Forward(src, dst []byte) (uint, uint, error) {
 					t = binary.LittleEndian.Uint16(src[hashPos:])
 				}
 
-				hashes[lzpxHash(binary.LittleEndian.Uint32(src[hashPos-4:]))] = (uint64(hashPos) << 16) | uint64(t)
+				hashes[lzpxHash(binary.LittleEndian.Uint32(src[hashPos-4:])&mask)] = (uint64(hashPos) << 16) | uint64(t)
 			}
 
 			srcIdx = next
@@ -314,15 +321,19 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 	srcIdx := 0
 	dstIdx := 0
 
-	// The transform header carries the hash stride and minimum match length.
+	// Older streams have bit 6 clear and use the full four-byte context.
 	header := int(src[srcIdx])
 	srcIdx++
+	mask := uint32(0xFFFFFFFF)
+	if header&0x40 != 0 {
+		mask = _LZPX_NUMERIC_MASK
+	}
 	stride := 1
 	if header&0x80 != 0 {
 		stride = 8
 	}
 	this.hashStride = stride
-	minMatch := (header & 0x3F) + 2
+	minMatch := (header & 0x0F) + 2
 
 	// The first four output bytes seed the hash context. Validate them
 	// against the first chunk alphabet before entering the chunk loop.
@@ -409,7 +420,7 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 				}
 
 				if dstIdx >= 4 {
-					hashes[lzpxHash(ctx)] = int32(dstIdx)
+					hashes[lzpxHash(ctx&mask)] = int32(dstIdx)
 				}
 
 				dst[dstIdx] = val
@@ -460,7 +471,7 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 				}
 			}
 
-			h := lzpxHash(ctx)
+			h := lzpxHash(ctx & mask)
 			ref := int(hashes[h])
 
 			if ref == 0 || ref >= dstIdx {
@@ -494,7 +505,7 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 			// read from the source ref rather than dst to avoid store-to-load stalls.
 			if stride > 1 {
 				for p := dstIdx + stride; p < next; p += stride {
-					hashes[lzpxHash(binary.LittleEndian.Uint32(dst[p-4:]))] = int32(p)
+					hashes[lzpxHash(binary.LittleEndian.Uint32(dst[p-4:])&mask)] = int32(p)
 				}
 
 				if dist >= length {
@@ -515,12 +526,12 @@ func (this *LZPXCodec) Inverse(src, dst []byte) (uint, uint, error) {
 				// feed ctx before overwriting dstIdx + n for n >= 1.
 				if dist >= length {
 					for n := 0; n < length; n++ {
-						hashes[lzpxHash(ctx)] = int32(dstIdx + n)
+						hashes[lzpxHash(ctx&mask)] = int32(dstIdx + n)
 						ctx = (ctx >> 8) | (uint32(dst[ref+n]) << 24)
 					}
 				} else {
 					for p := dstIdx + 1; p < next; p++ {
-						hashes[lzpxHash(binary.LittleEndian.Uint32(dst[p-4:]))] = int32(p)
+						hashes[lzpxHash(binary.LittleEndian.Uint32(dst[p-4:])&mask)] = int32(p)
 					}
 
 					ctx = binary.LittleEndian.Uint32(dst[next-4:])
@@ -560,4 +571,63 @@ func lzpxFindMatch(src []byte, srcIdx, ref, maxMatch int) int {
 	}
 
 	return n
+}
+
+// maskNumericLog samples adjacent lines to decide whether to mask the hash context.
+// Prefer masking when digits account for most changes and exact repeats are rare.
+func maskNumericLog(data []byte) bool {
+	// Center one window in each sixteenth of the block (64 KiB total at most).
+	width := min(4096, len(data)/16)
+	if width < 256 {
+		return false
+	}
+
+	changes, numeric := 0, 0
+	pairs, duplicates, digits, printable := 0, 0, 0, 0
+
+	for i := 0; i < 16; i++ {
+		start := int((int64(2*i+1)*int64(len(data))/16 - int64(width)) / 2)
+		prev, line := -1, -1
+
+		for j := start; j < start+width; j++ {
+			c := data[j]
+			if c >= '0' && c <= '9' {
+				digits++
+			}
+			if (c >= 32 && c <= 126) || c == '\t' || c == '\n' || c == '\r' {
+				printable++
+			}
+			if c != '\n' {
+				continue
+			}
+
+			// Only compare complete, adjacent nonempty lines within this window.
+			if prev >= 0 && line > prev+1 && j > line {
+				pairs++
+				if line-prev-1 == j-line {
+					before := changes
+					for k := 0; k < j-line; k++ {
+						a, b := data[prev+k], data[line+k]
+						if a == b {
+							continue
+						}
+						changes++
+						if a >= '0' && a <= '9' && b >= '0' && b <= '9' {
+							numeric++
+						}
+					}
+					if changes == before {
+						duplicates++
+					}
+				}
+			}
+
+			prev = line
+			line = j + 1
+		}
+	}
+
+	total := width * 16
+	return printable*100 >= total*95 && digits*5 >= total &&
+		pairs >= 32 && duplicates*10 < pairs && changes >= 128 && numeric*5 >= changes*4
 }
