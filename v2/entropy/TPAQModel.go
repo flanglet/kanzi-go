@@ -170,6 +170,14 @@ func hashTPAQLogical(x, y int32) int32 {
 	return h>>1 ^ h>>9 ^ int32(uint32(x)>>2) ^ int32(uint32(y)>>3) ^ _TPAQ_HASH
 }
 
+const _TPAQ_FIELD_SEP_MASK uint64 = (1 << '\t') | (1 << ' ') | (1 << ',') | (1 << ';')
+
+type tpaqFieldState struct {
+	pos   int32  // start position in buffer on the previous line
+	len   uint16 // byte length on the previous line
+	score uint8  // vertical alignment confidence (0..255)
+}
+
 // tpaqModel is the internal probability model used by TPAQEncoder and TPAQDecoder.
 // It uses a mixer to combine initial predictions derived for several
 // local contexts and a secondary symbol estimation to improve the
@@ -188,6 +196,13 @@ type tpaqModel struct {
 	stride               int32
 	repeat               int32
 	recordEnd            uint32
+	fieldIdx             int32
+	fieldStart           int32
+	fieldOff             int32
+	fieldHits            int32
+	fields               [32]tpaqFieldState
+	period               int32
+	column               int32
 	binCount             int32
 	matchLen             int32
 	matchPos             int32
@@ -650,25 +665,193 @@ func (this *tpaqModel) computePrediction(update bool, bit byte) {
 	this.pr = p + int(uint32(p-2048)>>31)
 }
 
+// Compare the candidate stride with its neighbor to reject runs and padding.
+func (this *tpaqModel) checkPeriod(end, period int32) bool {
+	hits := 0
+	adjacent := 0
+
+	for i := end - 1024; i < end; i++ {
+		b := this.buffer[i&this.bufferMask]
+
+		if b == this.buffer[(i-period)&this.bufferMask] {
+			hits++
+		}
+
+		if b == this.buffer[(i-period-1)&this.bufferMask] {
+			adjacent++
+		}
+	}
+
+	return hits > 128 && hits > 4*adjacent
+}
+
+// Detect a repeating binary record stride (2..128 bytes) by scanning the
+// last 1 KiB ending at `end`, then confirming on earlier windows.
+func (this *tpaqModel) detectPeriod(end int32) int32 {
+	// Require >= 25% high-bit bytes in this 1 KiB window.
+	binWin := 0
+
+	for i := end - 1024; i < end; i++ {
+		if this.buffer[i&this.bufferMask] >= 0x80 {
+			binWin++
+		}
+	}
+
+	if binWin < 256 {
+		return 0
+	}
+
+	best := 0
+	period := int32(0)
+	total := 0
+
+	for k := int32(1); k <= 128; k++ {
+		hits := 0
+
+		for i := end - 1024; i < end; i++ {
+			if this.buffer[i&this.bufferMask] == this.buffer[(i-k)&this.bufferMask] {
+				hits++
+			}
+		}
+
+		total += hits
+
+		// Prefer the shorter period when a multiple scores within 5%.
+		if hits > best+best/20 {
+			best = hits
+			period = k
+		}
+	}
+
+	// Require > 12.5% matches and a strong peak above mean (4x at 16 KiB, 8x at 128 KiB).
+	mult := 16
+	if end <= 32768 {
+		mult = 32
+	}
+
+	if period < 2 || best <= 128 || best*mult <= total {
+		return 0
+	}
+
+	if end <= 32768 {
+		if this.checkPeriod(end-8192, period) && this.checkPeriod(end, period) {
+			return period
+		}
+
+		return 0
+	}
+
+	if this.checkPeriod(end-32768, period) && this.checkPeriod(end-16384, period) && this.checkPeriod(end, period) {
+		return period
+	}
+
+	return 0
+}
+
+// For structured files/records, score the finished field against the same
+// field on the previous line, save its span for the next line, and reset counters.
+func (this *tpaqModel) advanceField(endOfLine bool) {
+	if this.fieldIdx < 32 {
+		f := &this.fields[this.fieldIdx]
+		if this.fieldOff > 0 && f.len > 0 && this.fieldHits*2 >= this.fieldOff {
+			f.score = uint8(min(255, int(f.score)+16))
+		} else if f.score > 24 {
+			f.score -= 24
+		} else {
+			f.score = 0
+		}
+		f.pos = this.fieldStart
+		f.len = uint16(min(this.fieldOff, 65535))
+	}
+
+	if endOfLine {
+		for i := this.fieldIdx + 1; i < 32; i++ {
+			this.fields[i].len = 0
+			if this.fields[i].score > 24 {
+				this.fields[i].score -= 24
+			} else {
+				this.fields[i].score = 0
+			}
+		}
+
+		this.fieldIdx = 0
+	} else {
+		this.fieldIdx++
+	}
+
+	this.fieldStart = this.pos
+	this.fieldOff = 0
+	this.fieldHits = 0
+}
+
 func (this *tpaqModel) advanceByte(value int) {
 	this.contextMatchLen = this.matchLen
 	this.buffer[this.pos&this.bufferMask] = uint8(value)
 	this.pos++
 
-	if value == '\n' && this.bsVersion >= 8 {
-		length := this.pos - this.lineStart
-		if length == this.stride {
-			this.repeat++
-		} else {
-			this.repeat = 0
-		}
-		this.stride = length
-		this.lineStart = this.pos
+	// Track active binary period (recheck every 64 KiB) or probe at 16 KiB and 128 KiB.
+	if this.period != 0 {
+		this.column++
 
-		// Cache the exclusive end of the eligible record once per line.
-		this.recordEnd = 0
-		if this.repeat >= 2 && length >= 8 && length <= 1024 {
-			this.recordEnd = uint32(this.pos) + uint32(length)
+		if this.column == this.period {
+			this.column = 0
+		}
+
+		if (this.pos&0xFFFF) == 0 && !this.checkPeriod(this.pos, this.period) {
+			this.period = 0
+			this.column = 0
+		}
+	} else if (this.pos == 16384 || this.pos == 131072) && this.bsVersion >= 8 &&
+		this.bufferMask >= this.pos-1 {
+		this.period = this.detectPeriod(this.pos)
+	}
+
+	// Track fixed-width lines and variable-length delimited fields in structured text records.
+	if this.bsVersion >= 8 {
+		if value == '\n' {
+			length := this.pos - this.lineStart
+			if length == this.stride {
+				this.repeat++
+			} else {
+				this.repeat = 0
+			}
+			this.stride = length
+			this.lineStart = this.pos
+
+			// Cache the exclusive end of the eligible record once per line.
+			this.recordEnd = 0
+			if this.repeat >= 2 && length >= 8 && length <= 1024 {
+				this.recordEnd = uint32(this.pos) + uint32(length)
+			}
+
+			if this.period == 0 && this.binCount < (this.pos>>2) {
+				this.advanceField(true)
+			}
+		} else if this.period == 0 && this.binCount < (this.pos>>2) {
+			// Common structured record separators: space, tab, comma, semicolon, pipe.
+			isSep := (uint(value) < 64 && ((_TPAQ_FIELD_SEP_MASK>>uint(value))&1) != 0) || value == '|'
+
+			if isSep {
+				if value != ' ' || (this.c4&0xFF) != ' ' {
+					this.advanceField(false)
+				} else {
+					this.fieldStart = this.pos
+				}
+			} else if value != '\r' {
+				// Count bytes matching the previous line at the same (field, offset).
+				if this.fieldIdx < 32 {
+					f := &this.fields[this.fieldIdx]
+
+					if this.fieldOff < int32(f.len) && uint32(this.pos-f.pos) <= uint32(this.bufferMask) {
+						ab := int(this.buffer[(f.pos+this.fieldOff)&this.bufferMask])
+						if value == ab || (uint(value-'0') < 10 && uint(ab-'0') < 10) {
+							this.fieldHits++
+						}
+					}
+				}
+
+				this.fieldOff++
+			}
 		}
 	}
 
@@ -761,8 +944,36 @@ func (this *tpaqModel) updateByteBypass(value int) bool {
 	return bypass
 }
 
+func (this *tpaqModel) setBinaryContext6() {
+	if this.useLogicalShift {
+		this.ctx6 = hashTPAQLogical(this.c4&_TPAQ_MASK_FFFF0000, int32(uint32(this.c8)>>16))
+	} else {
+		this.ctx6 = hashTPAQ(this.c4&_TPAQ_MASK_FFFF0000, this.c8>>16)
+	}
+}
+
 func (this *tpaqModel) prepareBytePrediction() {
 	this.pendingPrediction = false
+	this.ctx2 = createContext(2, this.c4&0x00FFFFFF)
+	this.ctx3 = createContext(3, this.c4)
+
+	// For periodic binary data, mix by column and use the preceding record.
+	if this.period != 0 {
+		col := this.column
+		above := int32(this.buffer[(this.pos-this.period)&this.bufferMask])
+		this.mixer = &this.mixers[(col<<1)&this.mixersMask]
+		this.ctx0 = col << 8
+		this.ctx1 = ((col << 8) | (this.c4 & 0xFF)) << 8
+		this.ctx4 = createContext(4, (col<<8)|above)
+		this.ctx5 = createContext(5, (col<<16)|(this.c4&0xFFFF))
+
+		if this.extra == true {
+			this.setBinaryContext6()
+		}
+
+		this.computePrediction(false, this.pendingSseBit)
+		return
+	}
 
 	// Select Neural Net
 	if this.contextMatchLen != 0 {
@@ -774,8 +985,6 @@ func (this *tpaqModel) prepareBytePrediction() {
 	// Add contexts to NN
 	this.ctx0 = (this.c4 & 0xFF) << 8
 	this.ctx1 = (this.c4 & 0xFFFF) << 8
-	this.ctx2 = createContext(2, this.c4&0x00FFFFFF)
-	this.ctx3 = createContext(3, this.c4)
 
 	if this.binCount < this.pos>>2 {
 		// Mostly text or mixed
@@ -820,11 +1029,7 @@ func (this *tpaqModel) prepareBytePrediction() {
 		this.ctx5 = this.ctx0 | (this.c8 << 16)
 
 		if this.extra == true {
-			if this.useLogicalShift {
-				this.ctx6 = hashTPAQLogical(this.c4&_TPAQ_MASK_FFFF0000, int32(uint32(this.c8)>>16))
-			} else {
-				this.ctx6 = hashTPAQ(this.c4&_TPAQ_MASK_FFFF0000, this.c8>>16)
-			}
+			this.setBinaryContext6()
 		}
 	}
 
@@ -843,6 +1048,25 @@ func (this *tpaqModel) prepareBytePrediction() {
 			idx++
 		}
 		this.mixer = &this.mixers[idx]
+	} else if this.bsVersion >= 8 && this.binCount < this.pos>>2 && this.fieldIdx < 32 {
+		// In variable-length structured files/records (logs, CSVs), align
+		// high-confidence fields with the previous line's same field.
+		f := &this.fields[this.fieldIdx]
+
+		// Activate once vertical alignment confidence reaches 64 (~4 aligned lines),
+		// up through the previous field's trailing separator, while still in the ring buffer.
+		if f.score >= 64 && this.fieldOff <= int32(f.len) && uint32(this.pos-f.pos) <= uint32(this.bufferMask) {
+			// Fetch the byte at the same (field, offset) on the previous line and pack
+			// (fieldIdx, clamped offset) into a 10-bit position ID to index ctx5 and the mixer.
+			above := int32(this.buffer[(f.pos+this.fieldOff)&this.bufferMask])
+			fid := (this.fieldIdx << 5) | min(this.fieldOff, 31)
+			this.ctx5 = createContext(5, int32(uint32(fid)*0x9E3779B1)^(above<<16)^(this.c4&0xFFFF))
+			idx := ((fid*257 + (this.c4 & 0xFF)) << 1) & this.mixersMask
+			if this.contextMatchLen != 0 {
+				idx++
+			}
+			this.mixer = &this.mixers[idx]
+		}
 	}
 
 	this.computePrediction(false, this.pendingSseBit)
