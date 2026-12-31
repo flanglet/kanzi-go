@@ -393,7 +393,13 @@ func (this *RLT) Forward(src, dst []byte) (uint, uint, error) {
 	var err error
 	maxDst := srcIdx
 	if srcIdx >= 1024 {
-		maxDst -= srcIdx >> 10
+		// Require a stronger reduction (>= 3.1%) when every byte value is present so
+		// literal escape pairs do not hurt downstream compression on binary/multimedia blocks.
+		if hasEscape {
+			maxDst -= srcIdx >> 5
+		} else {
+			maxDst -= srcIdx >> 10
+		}
 	}
 	if !res {
 		err = errors.New("RLT forward transform skip: output buffer is too small")
