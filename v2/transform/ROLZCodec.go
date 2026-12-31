@@ -350,7 +350,7 @@ func (this *rolzCodec1) Forward(src, dst []byte) (uint, uint, error) {
 		if dt == internal.DT_EXE {
 			delta = 3
 			flags |= 8
-		} else if dt == internal.DT_DNA {
+		} else if dt == internal.DT_DNA || dt == internal.DT_PLANAR {
 			delta = 8
 			this.minMatch = _ROLZ_MIN_MATCH7
 			flags |= 4
@@ -509,9 +509,7 @@ func (this *rolzCodec1) Forward(src, dst []byte) (uint, uint, error) {
 
 		// Choose from the first chunk's literals and reuse the order for all chunks.
 		if startChunk == 0 {
-			if litIdx >= 1<<17 {
-				litOrder = 1
-			}
+			litOrder = selectLiteralOrderROLZ(litBuf[0:litIdx])
 			dst[4] = flags | byte(litOrder)
 		}
 
@@ -1036,6 +1034,83 @@ func (this *rolzCodec1) MaxEncodedLen(srcLen int) int {
 	return srcLen
 }
 
+// Pick the ANS order for literals from estimated costs (entropy + frequency tables).
+// Order 1 wins on most data but loses when contexts carry little information, because
+// it pays for up to 256 frequency tables.
+func selectLiteralOrderROLZ(block []byte) uint {
+	length := len(block)
+
+	// Too few literals: order 1 tables would cost more than they save
+	if length < (1 << 17) {
+		return 0
+	}
+
+	// Sample every other chunk, sparser beyond 4 MiB of literals (~2 MiB sampled
+	// per estimate), so the cost per block is bounded.
+	stride := max(2, (length>>21)+1)
+	// Approximate cost of one non-zero frequency in encoded ANS tables (bits),
+	// calibrated against ANSRangeEncoder output.
+	const tableEntryBits0 = uint64(7)
+	const tableEntryBits1 = uint64(10)
+	// Order 0 uses 16 KiB ANS chunks: estimate per chunk to capture local adaptivity.
+	const chunk0 = 1 << 14
+	var histo0 [256]int
+	bits0 := uint64(0)
+	sampled := uint64(0)
+
+	for i := 0; i < length; i += stride * chunk0 {
+		l := min(chunk0, length-i)
+		clear(histo0[:])
+		internal.ComputeHistogram(block[i:i+l], histo0[:], true, false)
+		nz := uint64(0)
+
+		for j := range 256 {
+			if histo0[j] != 0 {
+				nz++
+			}
+		}
+
+		// ComputeFirstOrderEntropy1024 returns 1/128 bit units per byte
+		bits0 += (uint64(internal.ComputeFirstOrderEntropy1024(l, histo0[:])) * uint64(l) >> 7) + nz*tableEntryBits0
+		sampled += uint64(l)
+	}
+
+	bits0 = bits0 * uint64(length) / sampled
+
+	// Order 1 uses (16 KiB << 8) ANS chunks. Undersampling lowers the order 1 estimate
+	// (fewer contexts seen), which only biases the choice towards order 1, the
+	// historical default.
+	const seg1 = 1 << 16
+	chunks1 := uint64(length+(1<<22)-1) >> 22
+	histo1 := make([]int, 65536)
+	sampled1 := 0
+
+	for i := 0; i < length; i += stride * seg1 {
+		l := min(seg1, length-i)
+		internal.ComputeHistogram(block[i:i+l], histo1, false, false)
+		sampled1 += l
+	}
+
+	nz1 := uint64(0)
+
+	for i := range 65536 {
+		if histo1[i] != 0 {
+			nz1++
+		}
+	}
+
+	bits1 := (uint64(internal.ComputeOrder1Entropy1024(sampled1, histo1)) * uint64(length) >> 7) +
+		chunks1*nz1*tableEntryBits1
+
+	// The static estimates are only accurate to a couple of percent: keep order 1
+	// (the historical default) unless order 0 is clearly cheaper.
+	if bits0*40 < bits1*39 {
+		return 0
+	}
+
+	return 1
+}
+
 func emitLengthROLZ(block []byte, litLen int) int {
 	idx := 0
 
@@ -1237,7 +1312,7 @@ func (this *rolzCodec2) Forward(src, dst []byte) (uint, uint, error) {
 		if dt == internal.DT_EXE {
 			delta = 3
 			flags |= 8
-		} else if dt == internal.DT_DNA {
+		} else if dt == internal.DT_DNA || dt == internal.DT_PLANAR {
 			delta = 8
 			this.minMatch = _ROLZ_MIN_MATCH7
 			flags |= 4

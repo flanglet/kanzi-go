@@ -34,6 +34,7 @@ const (
 	DT_UTF8           DataType = 8
 	DT_SMALL_ALPHABET DataType = 9
 	DT_RECORD         DataType = 10
+	DT_PLANAR         DataType = 11
 )
 
 var (
@@ -209,6 +210,44 @@ func ComputeFirstOrderEntropy1024(blockLen int, histo []int) int {
 
 		log1024, _ := Log2ScaledBy1024(uint32(histo[i]))
 		sum += ((uint64(histo[i]) * uint64(logLength1024-log1024)) >> 3)
+	}
+
+	return int(sum / uint64(blockLen))
+}
+
+// ComputeOrder1Entropy1024 computes the order 1 entropy of the block
+// and scales the result by 1024 (result in the [0..1024] range).
+// Incoming slice length must be at least 65536.
+func ComputeOrder1Entropy1024(blockLen int, histo []int) int {
+	if blockLen == 0 {
+		return 0
+	}
+
+	_ = histo[65535]
+	sum := uint64(0)
+
+	for prev := range 256 {
+		row := histo[prev*256 : prev*256+256]
+		total := 0
+
+		for cur := range 256 {
+			total += row[cur]
+		}
+
+		if total == 0 {
+			continue
+		}
+
+		logTotal, _ := Log2ScaledBy1024(uint32(total))
+
+		for cur := range 256 {
+			freq := row[cur]
+
+			if freq != 0 {
+				logFreq, _ := Log2ScaledBy1024(uint32(freq))
+				sum += ((uint64(freq) * uint64(logTotal-logFreq)) >> 3)
+			}
+		}
 	}
 
 	return int(sum / uint64(blockLen))

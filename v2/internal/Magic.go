@@ -43,13 +43,13 @@ const (
 
 	BZIP2_MAGIC   = 0x425A68
 	MP3_ID3_MAGIC = 0x494433
+	GZIP_MAGIC    = 0x1F8B08
 
-	GZIP_MAGIC = 0x1F8B
-	BMP_MAGIC  = 0x424D
-	WIN_MAGIC  = 0x4D5A
-	PBM_MAGIC  = 0x5034 // bin only
-	PGM_MAGIC  = 0x5035 // bin only
-	PPM_MAGIC  = 0x5036 // bin only
+	BMP_MAGIC = 0x424D
+	WIN_MAGIC = 0x4D5A
+	PBM_MAGIC = 0x5034 // bin only
+	PGM_MAGIC = 0x5035 // bin only
+	PPM_MAGIC = 0x5036 // bin only
 
 )
 
@@ -63,10 +63,6 @@ var (
 		ELF_MAGIC, MAC_MAGIC32, MAC_CIGAM32, MAC_MAGIC64, MAC_CIGAM64,
 		ZSTD_MAGIC, BROTLI_MAGIC, CAB_MAGIC, RIFF_MAGIC, FLAC_MAGIC,
 		XZ_MAGIC, KNZ_MAGIC, RAR_MAGIC,
-	}
-
-	_KEYS16 = [3]uint{
-		GZIP_MAGIC, BMP_MAGIC, WIN_MAGIC,
 	}
 )
 
@@ -82,8 +78,10 @@ func GetMagicType(src []byte) uint {
 		return key
 	}
 
-	if ((key >> 8) == BZIP2_MAGIC) || ((key >> 8) == MP3_ID3_MAGIC) {
-		return key >> 8
+	key24 := key >> 8
+
+	if (key24 == BZIP2_MAGIC) || (key24 == MP3_ID3_MAGIC) || (key24 == GZIP_MAGIC) {
+		return key24
 	}
 
 	for _, k := range _KEYS32 {
@@ -94,10 +92,8 @@ func GetMagicType(src []byte) uint {
 
 	key16 := key >> 16
 
-	for _, k := range _KEYS16 {
-		if key16 == k {
-			return key16
-		}
+	if (key16 == BMP_MAGIC) || (key16 == WIN_MAGIC) {
+		return key16
 	}
 
 	if (key16 == PBM_MAGIC) || (key16 == PGM_MAGIC) || (key16 == PPM_MAGIC) {

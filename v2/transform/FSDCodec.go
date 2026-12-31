@@ -25,6 +25,8 @@ import (
 
 const (
 	_FSD_MIN_BLOCK_LENGTH = 1024
+	_FSD_SHUFFLE_MIN_LEN  = 65536
+	_FSD_SHUFFLE_CODING     = byte(6) // bucketed (2) | raw lanes, no residual (4)
 	_FSD_ESCAPE_TOKEN     = 0xFF
 	_FSD_DELTA_CODING     = byte(0)
 	_FSD_XOR_CODING       = byte(1)
@@ -204,21 +206,23 @@ func fsdInverseBucketedDelta8(src, dst []byte, dataLength, srcIdx int) int {
 	return srcIdx
 }
 
-func fsdSampleHistograms(src []byte, count10, count5 int, histo *[7][256]int) {
+func fsdSampleHistograms(src []byte, count10, count5 int, histo *[7][256]int, lanes *[8][256]int) {
 	for s := range 3 {
-		in := src[s*(2*count5):]
+		base := s * (2 * count5)
+		in := src[base:]
 		i := count10
+		phase := (base + i) & 7
 		p16 := binary.LittleEndian.Uint32(in[i-16:])
 		p12 := binary.LittleEndian.Uint32(in[i-12:])
 		p8 := binary.LittleEndian.Uint32(in[i-8:])
 		p4 := binary.LittleEndian.Uint32(in[i-4:])
 		for ; i+4 <= count5; i += 4 {
 			cur := binary.LittleEndian.Uint32(in[i:])
-			x0 := cur
-			histo[0][byte(x0>>0)]++
-			histo[0][byte(x0>>8)]++
-			histo[0][byte(x0>>16)]++
-			histo[0][byte(x0>>24)]++
+			lanes[(phase+0)&7][byte(cur>>0)]++
+			lanes[(phase+1)&7][byte(cur>>8)]++
+			lanes[(phase+2)&7][byte(cur>>16)]++
+			lanes[(phase+3)&7][byte(cur>>24)]++
+			phase ^= 4
 			x1 := cur ^ ((cur << 8) | (p4 >> 24))
 			histo[1][byte(x1>>0)]++
 			histo[1][byte(x1>>8)]++
@@ -255,7 +259,7 @@ func fsdSampleHistograms(src []byte, count10, count5 int, histo *[7][256]int) {
 			p4 = cur
 		}
 		for ; i < count5; i++ {
-			histo[0][in[i]]++
+			lanes[(base+i)&7][in[i]]++
 			histo[1][in[i]^in[i-1]]++
 			histo[2][in[i]^in[i-2]]++
 			histo[3][in[i]^in[i-3]]++
@@ -264,9 +268,78 @@ func fsdSampleHistograms(src []byte, count10, count5 int, histo *[7][256]int) {
 			histo[6][in[i]^in[i-16]]++
 		}
 	}
+
+	for b := range 256 {
+		histo[0][b] = lanes[0][b] + lanes[1][b] + lanes[2][b] + lanes[3][b] +
+			lanes[4][b] + lanes[5][b] + lanes[6][b] + lanes[7][b]
+	}
 }
 
-func fsdForwardBucketed(src, dst []byte, dstIdx, dist int) int {
+// Return the best byte-lane shuffle stride (2, 4, or 8), or 0 if shuffling is not worthwhile.
+func fsdFindShuffleDistance(lanes *[8][256]int, total, ent0 int) int {
+	best := ent0
+	dist := 0
+	var merged [256]int
+
+	for d := 2; d <= 8; d <<= 1 {
+		ent := int64(0)
+
+		for lane := range d {
+			clear(merged[:])
+			n := 0
+
+			for k := lane; k < 8; k += d {
+				for b := range 256 {
+					merged[b] += lanes[k][b]
+					n += lanes[k][b]
+				}
+			}
+
+			ent += int64(internal.ComputeFirstOrderEntropy1024(n, merged[:])) * int64(n)
+		}
+
+		ed := int(ent / int64(total))
+
+		// Require a clear margin for finer splits to avoid overfitting smaller lane samples.
+		if dist == 0 || ed*32 < best*31 {
+			best = ed
+			dist = d
+		}
+	}
+
+	if (ent0-best)*16 < ent0 {
+		return 0
+	}
+
+	return dist
+}
+
+// Fallback shuffle-only mode for uncorrelated lane-structured data when delta coding does not win.
+// Lag-1 byte equality (eq1) guards against LZ-friendly data whose matches shuffling would break.
+func (this *FSDCodec) tryForwardShuffle(src, dst []byte, eq1 int, lanes *[8][256]int, total, ent0 int) (uint, bool) {
+	if len(src) < _FSD_SHUFFLE_MIN_LEN || eq1*64 >= total {
+		return 0, false
+	}
+
+	shuffleDist := fsdFindShuffleDistance(lanes, total, ent0)
+
+	if shuffleDist == 0 {
+		return 0, false
+	}
+
+	dst[0] = _FSD_SHUFFLE_CODING
+	dst[1] = byte(shuffleDist)
+	copy(dst[2:], src[:shuffleDist])
+	dstIdx := fsdForwardBucketed(src, dst, 2+shuffleDist, shuffleDist, false)
+
+	if this.ctx != nil {
+		(*this.ctx)["dataType"] = internal.DT_PLANAR
+	}
+
+	return uint(dstIdx), true
+}
+
+func fsdForwardBucketed(src, dst []byte, dstIdx, dist int, delta bool) int {
 	tileLength := dist * (1 << 15)
 	var outs, idxs [8]int
 	for tileStart := 0; tileStart < len(src); tileStart += tileLength {
@@ -287,15 +360,22 @@ func fsdForwardBucketed(src, dst []byte, dstIdx, dist int) int {
 		pos, outIdx := firstStart, 0
 		if dist == 2 {
 			for ; pos+8 <= tileEnd; pos += 8 {
-				z0 := fsdZigzagSwar64(binary.LittleEndian.Uint64(src[pos+0:]), binary.LittleEndian.Uint64(src[pos+-2:]))
+				z0 := binary.LittleEndian.Uint64(src[pos+0:])
+				if delta {
+					z0 = fsdZigzagSwar64(z0, binary.LittleEndian.Uint64(src[pos+-2:]))
+				}
 				binary.LittleEndian.PutUint32(dst[outs[0]+outIdx:], (uint32(byte(z0>>0))<<0)|(uint32(byte(z0>>16))<<8)|(uint32(byte(z0>>32))<<16)|(uint32(byte(z0>>48))<<24))
 				binary.LittleEndian.PutUint32(dst[outs[1]+outIdx:], (uint32(byte(z0>>8))<<0)|(uint32(byte(z0>>24))<<8)|(uint32(byte(z0>>40))<<16)|(uint32(byte(z0>>56))<<24))
 				outIdx += 4
 			}
 		} else if dist == 4 {
 			for ; pos+16 <= tileEnd; pos += 16 {
-				z0 := fsdZigzagSwar64(binary.LittleEndian.Uint64(src[pos+0:]), binary.LittleEndian.Uint64(src[pos+-4:]))
-				z1 := fsdZigzagSwar64(binary.LittleEndian.Uint64(src[pos+8:]), binary.LittleEndian.Uint64(src[pos+4:]))
+				z0 := binary.LittleEndian.Uint64(src[pos+0:])
+				z1 := binary.LittleEndian.Uint64(src[pos+8:])
+				if delta {
+					z0 = fsdZigzagSwar64(z0, binary.LittleEndian.Uint64(src[pos+-4:]))
+					z1 = fsdZigzagSwar64(z1, binary.LittleEndian.Uint64(src[pos+4:]))
+				}
 				binary.LittleEndian.PutUint32(dst[outs[0]+outIdx:], (uint32(byte(z0>>0))<<0)|(uint32(byte(z0>>32))<<8)|(uint32(byte(z1>>0))<<16)|(uint32(byte(z1>>32))<<24))
 				binary.LittleEndian.PutUint32(dst[outs[1]+outIdx:], (uint32(byte(z0>>8))<<0)|(uint32(byte(z0>>40))<<8)|(uint32(byte(z1>>8))<<16)|(uint32(byte(z1>>40))<<24))
 				binary.LittleEndian.PutUint32(dst[outs[2]+outIdx:], (uint32(byte(z0>>16))<<0)|(uint32(byte(z0>>48))<<8)|(uint32(byte(z1>>16))<<16)|(uint32(byte(z1>>48))<<24))
@@ -304,7 +384,10 @@ func fsdForwardBucketed(src, dst []byte, dstIdx, dist int) int {
 			}
 		} else if dist == 8 {
 			for ; pos+8 <= tileEnd; pos += 8 {
-				z0 := fsdZigzagSwar64(binary.LittleEndian.Uint64(src[pos+0:]), binary.LittleEndian.Uint64(src[pos+-8:]))
+				z0 := binary.LittleEndian.Uint64(src[pos+0:])
+				if delta {
+					z0 = fsdZigzagSwar64(z0, binary.LittleEndian.Uint64(src[pos+-8:]))
+				}
 				dst[outs[0]+outIdx] = byte(z0 >> 0)
 				dst[outs[1]+outIdx] = byte(z0 >> 8)
 				dst[outs[2]+outIdx] = byte(z0 >> 16)
@@ -321,7 +404,11 @@ func fsdForwardBucketed(src, dst []byte, dstIdx, dist int) int {
 		}
 		for ; pos < tileEnd; pos++ {
 			lane := (pos - firstStart) & (dist - 1)
-			dst[outs[lane]+idxs[lane]] = fsdZigzagByte(src[pos], src[pos-dist])
+			if delta {
+				dst[outs[lane]+idxs[lane]] = fsdZigzagByte(src[pos], src[pos-dist])
+			} else {
+				dst[outs[lane]+idxs[lane]] = src[pos]
+			}
 			idxs[lane]++
 		}
 	}
@@ -382,7 +469,7 @@ type FSDCodec struct {
 // NewFSDCodec creates a new instance of FSDCodec
 func NewFSDCodec() (*FSDCodec, error) {
 	this := &FSDCodec{}
-	this.bsVersion = 7
+	this.bsVersion = 8
 	return this, nil
 }
 
@@ -391,7 +478,7 @@ func NewFSDCodec() (*FSDCodec, error) {
 func NewFSDCodecWithCtx(ctx *map[string]any) (*FSDCodec, error) {
 	this := &FSDCodec{}
 	this.ctx = ctx
-	this.bsVersion = 7
+	this.bsVersion = 8
 
 	if ctx != nil {
 		if val, containsKey := (*ctx)["bsVersion"]; containsKey {
@@ -457,21 +544,12 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 
 	magic := internal.GetMagicType(src)
 
-	// Skip detection except for a few candidate types
-	switch magic {
-	case internal.BMP_MAGIC:
-		break
-	case internal.RIFF_MAGIC:
-		break
-	case internal.PBM_MAGIC:
-		break
-	case internal.PGM_MAGIC:
-		break
-	case internal.PPM_MAGIC:
-		break
-	case internal.NO_MAGIC:
-		break
-	default:
+	// Skip already compressed or non-multimedia known formats
+	if internal.IsDataCompressed(magic) == true {
+		return 0, 0, fmt.Errorf("FSD forward skip: found %#x magic value header", magic)
+	}
+
+	if (magic != internal.NO_MAGIC) && (internal.IsDataMultimedia(magic) == false) {
 		return 0, 0, fmt.Errorf("FSD forward skip: found %#x magic value header", magic)
 	}
 
@@ -479,7 +557,8 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 	count10 := count / 10
 	count5 := 2 * count10 // count5=count/5 does not guarantee count5=2*count10 !
 	var histo [7][256]int
-	fsdSampleHistograms(src, count10, count5, &histo)
+	var lanes [8][256]int
+	fsdSampleHistograms(src, count10, count5, &histo, &lanes)
 
 	// Find if entropy is lower post transform
 	var ent [7]int
@@ -493,8 +572,14 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 		}
 	}
 
-	// If not better, quick exit
+	eq1 := histo[1][0]
+
+	// If not better, try shuffle-only fallback before exiting
 	if ent[minIdx] >= ent[0] {
+		if dstLen, ok := this.tryForwardShuffle(src, dst, eq1, &lanes, 3*count10, ent[0]); ok {
+			return uint(count), dstLen, nil
+		}
+
 		if this.ctx != nil && dt == internal.DT_UNDEFINED {
 			(*this.ctx)["dataType"] = internal.DetectSimpleType(3*count10, histo[0][:])
 		}
@@ -524,7 +609,7 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 	srcIdx += dist
 	dstIdx += dist
 	if bucketed {
-		dstIdx = fsdForwardBucketed(src, dst, dstIdx, dist)
+		dstIdx = fsdForwardBucketed(src, dst, dstIdx, dist, true)
 		srcIdx = count
 	} else {
 		for srcIdx+8 <= count {
@@ -640,6 +725,10 @@ func (this *FSDCodec) Forward(src, dst []byte) (uint, uint, error) {
 	var err error
 
 	if entropy := internal.ComputeFirstOrderEntropy1024(sampleCount, histo[1][:]); entropy*100 >= ent[0]*99 {
+		if dstLen, ok := this.tryForwardShuffle(src, dst, eq1, &lanes, 3*count10, ent[0]); ok {
+			return uint(count), dstLen, nil
+		}
+
 		if this.ctx != nil && dt == internal.DT_UNDEFINED {
 			(*this.ctx)["dataType"] = internal.DetectSimpleType(3*count10, histo[0][:])
 		}
@@ -679,8 +768,19 @@ func (this *FSDCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		return 0, 0, errors.New("FSD inverse transform failed: invalid distance")
 	}
 
-	if (this.bsVersion >= 7 && (modeValue&^3) != 0) || (this.bsVersion < 7 && modeValue > 1) {
+	modeMask := 3
+	if this.bsVersion >= 8 {
+		modeMask = 7
+	}
+
+	if (this.bsVersion >= 7 && (modeValue&^modeMask) != 0) || (this.bsVersion < 7 && modeValue > 1) {
 		return 0, 0, errors.New("FSD inverse transform failed: invalid mode")
+	}
+
+	shuffled := (modeValue & 4) != 0
+
+	if shuffled && (mode != _FSD_SHUFFLE_CODING || (dist != 2 && dist != 4 && dist != 8)) {
+		return 0, 0, errors.New("FSD inverse transform failed: invalid shuffle header")
 	}
 
 	srcEnd := len(src)
@@ -716,7 +816,21 @@ func (this *FSDCodec) Inverse(src, dst []byte) (uint, uint, error) {
 		}
 	} else if bucketed {
 		tileLength := dist * (1 << 15)
-		if coding == _FSD_DELTA_CODING {
+		if shuffled {
+			for tileStart := 0; tileStart < dataLength; tileStart += tileLength {
+				tileEnd := tileStart + min(tileLength, dataLength-tileStart)
+				for lane := range dist {
+					firstPos := tileStart + lane
+					if tileStart == 0 {
+						firstPos += dist
+					}
+					for pos := firstPos; pos < tileEnd; pos += dist {
+						dst[pos] = src[srcIdx]
+						srcIdx++
+					}
+				}
+			}
+		} else if coding == _FSD_DELTA_CODING {
 			if dist == 8 {
 				srcIdx = fsdInverseBucketedDelta8(src, dst, dataLength, srcIdx)
 			} else {
