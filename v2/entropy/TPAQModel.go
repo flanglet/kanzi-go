@@ -665,8 +665,41 @@ func (this *tpaqModel) computePrediction(update bool, bit byte) {
 	this.pr = p + int(uint32(p-2048)>>31)
 }
 
+// Sum how much each byte differs from the byte k positions earlier (wrapping around 256)
+// over the 1 KiB window ending at end.
+func (this *tpaqModel) deltaSum(end, k int32) int {
+	sum := 0
+
+	for i := end - 1024; i < end; i++ {
+		d := (int(this.buffer[i&this.bufferMask]) - int(this.buffer[(i-k)&this.bufferMask])) & 0xFF
+
+		if d <= 128 {
+			sum += d
+		} else {
+			sum += 256 - d
+		}
+	}
+
+	return sum
+}
+
 // Compare the candidate stride with its neighbor to reject runs and padding.
 func (this *tpaqModel) checkPeriod(end, period int32) bool {
+	// For 3- and 4-byte audio/image samples, check that over this 1 KiB window
+	// the average byte change at period is < 48/byte, < 60% of both neighbors,
+	// and at least 1.5/byte (3 * 512 = 1536) smaller than both neighbors.
+	if period == 3 || period == 4 {
+		dk := this.deltaSum(end, period)
+		adj := this.deltaSum(end, period-1)
+		dp := this.deltaSum(end, period+1)
+
+		if dp < adj {
+			adj = dp
+		}
+
+		return dk < 48*1024 && dk*5 < adj*3 && adj-dk > 3*512
+	}
+
 	hits := 0
 	adjacent := 0
 
@@ -688,15 +721,53 @@ func (this *tpaqModel) checkPeriod(end, period int32) bool {
 // Detect a repeating binary record stride (2..128 bytes) by scanning the
 // last 1 KiB ending at `end`, then confirming on earlier windows.
 func (this *tpaqModel) detectPeriod(end int32) int32 {
-	// Require >= 25% high-bit bytes in this 1 KiB window.
 	binWin := 0
+	nonText := 0
 
 	for i := end - 1024; i < end; i++ {
-		if this.buffer[i&this.bufferMask] >= 0x80 {
+		b := this.buffer[i&this.bufferMask]
+
+		if b >= 0x80 {
 			binWin++
+			nonText++
+		} else if b < 32 && b != '\t' && b != '\n' && b != '\r' {
+			nonText++
 		}
 	}
 
+	// First check for 3-byte (RGB) or 4-byte (16-bit stereo audio / RGBA) sample spacing.
+	if nonText >= 256 {
+		bestK := int32(0)
+		bestDk := 1 << 30
+		prevEnd := end - 32768
+
+		if end <= 32768 {
+			prevEnd = end - 8192
+		}
+
+		for k := int32(3); k <= 4; k++ {
+			if this.checkPeriod(end, k) && this.checkPeriod(prevEnd, k) {
+				dk := this.deltaSum(end, k)
+
+				// Skip 4-byte spacing if 2-byte spacing is already closer
+				// (avoids mistaking 2-byte data for 4-byte data).
+				if k == 4 && dk*5 >= this.deltaSum(end, 2)*3 {
+					continue
+				}
+
+				if dk < bestDk {
+					bestDk = dk
+					bestK = k
+				}
+			}
+		}
+
+		if bestK != 0 {
+			return bestK
+		}
+	}
+
+	// Require >= 25% high-bit bytes for general binary record detection.
 	if binWin < 256 {
 		return 0
 	}
@@ -961,11 +1032,28 @@ func (this *tpaqModel) prepareBytePrediction() {
 	if this.period != 0 {
 		col := this.column
 		above := int32(this.buffer[(this.pos-this.period)&this.bufferMask])
-		this.mixer = &this.mixers[(col<<1)&this.mixersMask]
-		this.ctx0 = col << 8
 		this.ctx1 = ((col << 8) | (this.c4 & 0xFF)) << 8
 		this.ctx4 = createContext(4, (col<<8)|above)
 		this.ctx5 = createContext(5, (col<<16)|(this.c4&0xFFFF))
+
+		// For 3- and 4-byte audio/image samples, predict the next byte by continuing
+		// the trend of the last two samples in the same channel, and pick a mixer
+		// by channel, brightness/level band, and match state.
+		if this.period == 3 || this.period == 4 {
+			prev2 := int32(this.buffer[(this.pos-(this.period<<1))&this.bufferMask])
+			pred := (2*above - prev2) & 0xFF
+			this.ctx0 = pred << 8
+			mIdx := (((col << 3) | (above >> 5)) << 1) & this.mixersMask
+
+			if this.contextMatchLen != 0 {
+				mIdx++
+			}
+
+			this.mixer = &this.mixers[mIdx]
+		} else {
+			this.ctx0 = col << 8
+			this.mixer = &this.mixers[(col<<1)&this.mixersMask]
+		}
 
 		if this.extra == true {
 			this.setBinaryContext6()
