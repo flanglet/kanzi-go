@@ -16,6 +16,7 @@ limitations under the License.
 package transform
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -804,6 +805,19 @@ func detectExeType(src []byte, codeStart, codeEnd *int) byte {
 	jumpsARM64 := 0
 	count := *codeEnd - *codeStart
 	var histo [256]int
+
+	// The opcode scan skips bytes after an x86 0x0F prefix. Without that prefix,
+	// a plain histogram preserves the data type passed to subsequent transforms.
+	// If either 0x00 or 0xFF is absent, its minimum frequency cannot be met.
+	if count >= 16384 {
+		code := src[*codeStart:*codeEnd]
+
+		if bytes.IndexByte(code, _EXE_X86_TWO_BYTE_PREFIX) < 0 &&
+			(bytes.IndexByte(code, 0) < 0 || bytes.IndexByte(code, 0xFF) < 0) {
+			internal.ComputeHistogram(code, histo[:], true, false)
+			return _EXE_NOT_EXE | byte(internal.DetectSimpleType(count, histo[:]))
+		}
+	}
 
 	for i := *codeStart; i < *codeEnd; i++ {
 		if i&3 == 0 && *codeEnd-i >= 8 && !exeHasSpecial(binary.LittleEndian.Uint64(src[i:])) {
