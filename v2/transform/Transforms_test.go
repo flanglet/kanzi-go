@@ -1290,7 +1290,7 @@ func TestLZFDecoderValidation(t *testing.T) {
 	validPayload := append([]byte{literalToken}, bytes.Repeat([]byte{0x5A}, 24)...)
 	valid := makeLZFTestStream(24, 0x08, validPayload)
 	badFlags := append([]byte(nil), valid...)
-	badFlags[4] |= 0x20
+	badFlags[4] |= 0x40
 	shortLiterals := makeLZFTestStream(24, 0x08, append([]byte{literalToken}, bytes.Repeat([]byte{0x5A}, 23)...))
 	badDistance := makeLZFTestStream(24, 0x08, []byte{repeatToken})
 
